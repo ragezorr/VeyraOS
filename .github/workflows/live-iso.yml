@@ -84,9 +84,10 @@ jobs:
           iso=$(find target/ci-live-artifact -maxdepth 1 -type f -name '*.iso' -print -quit)
           python tests/native_drm_vm_smoke.py --iso "$iso" --ovmf-code /usr/share/OVMF/OVMF_CODE_4M.fd --ovmf-vars /usr/share/OVMF/OVMF_VARS_4M.fd --out target/ci-real-install --memory 4096 --require-glass --cursor-qa --install-qa
           qemu-img check target/ci-real-install/new-target.qcow2
-          python tests/installed_disk_vm_smoke.py --image target/ci-real-install/new-target.qcow2 --ovmf-code /usr/share/OVMF/OVMF_CODE_4M.fd --ovmf-vars /usr/share/OVMF/OVMF_VARS_4M.fd --out target/ci-real-install-boot --memory 3000
+          python tests/installed_disk_vm_smoke.py --image target/ci-real-install/new-target.qcow2 --ovmf-code /usr/share/OVMF/OVMF_CODE_4M.fd --ovmf-vars /usr/share/OVMF/OVMF_VARS_4M.fd --out target/ci-real-install-boot --memory 3000 --terminal-qa
           ffmpeg -hide_banner -loglevel error -i target/ci-real-install/08-installed.ppm target/ci-real-install/installed.png
           ffmpeg -hide_banner -loglevel error -i target/ci-real-install-boot/02-installed-reboot.ppm target/ci-real-install-boot/reboot.png
+          ffmpeg -hide_banner -loglevel error -i target/ci-real-install-boot/04-terminal-command.ppm target/ci-real-install-boot/terminal.png
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
@@ -105,5 +106,7 @@ jobs:
             target/ci-real-install-boot/serial.log
             target/ci-real-install-boot/qemu.log
             target/ci-real-install-boot/reboot.png
+            target/ci-real-install-boot/terminal.png
+            target/ci-real-install-boot/terminal-acceptance.json
           if-no-files-found: warn
           retention-days: 3

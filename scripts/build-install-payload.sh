@@ -60,6 +60,10 @@ for name in veyra-compositor veyra-installer veyra-files veyra-settings veyra-mo
  install -m 0755 "$bins/$name" "$root/opt/veyra/bin/$name"
 done
 install -m 0755 iso/installed/veyra-session "$root/opt/veyra/bin/veyra-session"
+bash scripts/install-terminal-files.sh "$root"
+arch-chroot "$root" /usr/bin/foot --config=/etc/veyra/terminal.ini --check-config
+arch-chroot "$root" /usr/bin/ldd /usr/bin/foot >"$out/foot.ldd"
+! grep -q 'not found' "$out/foot.ldd"
 cp -R crates/veyra-ui/assets/colloid-core "$root/opt/veyra/colloid-core"
 (cd "$root/opt/veyra/colloid-core"; find . -type f -print0 | sort -z | xargs -0 sha256sum >../colloid-core.sha256; mv ../colloid-core.sha256 SHA256SUMS)
 install -Dm0644 crates/veyra-ui/assets/inter/LICENSE.txt "$root/opt/veyra/licenses/Inter-LICENSE.txt"

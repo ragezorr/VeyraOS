@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=Terminal
+Name[ru]=Терминал
+Name[uk]=Термінал
+GenericName=Terminal emulator
+GenericName[ru]=Командная строка
+Comment=Run Bash and Linux programs
+Keywords=terminal;console;shell;bash;консоль;командная строка;
+Exec=/usr/bin/foot --config=/etc/veyra/terminal.ini --app-id=foot
+TryExec=/usr/bin/foot
+Icon=terminal
+Terminal=false
+DBusActivatable=false
+Categories=System;TerminalEmulator;

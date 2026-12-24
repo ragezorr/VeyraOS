@@ -48,6 +48,7 @@ def run(a):
           '-drive','if=none,id=witness,format=raw,file='+str(witness),
           '-device','virtio-blk-pci,drive=witness,serial=VEYRA_QA_WITNESS',
           '-serial','file:'+str(log),'-qmp','unix:'+str(path)+',server=on,wait=off']
+        if a.terminal_qa: argv+=['-device','virtio-tablet-pci']
         proc=subprocess.Popen(argv,stdout=qlog,stderr=qlog,stdin=subprocess.DEVNULL)
         def read():return log.read_text(errors='replace') if log.exists() else ''
         def wait(pred,desc,timeout):
@@ -91,6 +92,10 @@ def run(a):
                 t=wait(lambda t:booted(t,2),'Installed disk second UEFI boot',300)
                 time.sleep(1)
                 assert capture('02-installed-reboot')==dims
+                if a.terminal_qa:
+                    from terminal_vm_qa import terminal_qa
+                    terminal=terminal_qa(qmp,read,wait,capture,out,dims)
+                    (out/'terminal-acceptance.json').write_text(json.dumps(terminal,indent=2))
                 qmp('quit')
         finally:
             if proc.poll() is None:
@@ -115,6 +120,7 @@ if __name__=='__main__':
     p.add_argument('--ovmf-code',required=True,type=Path)
     p.add_argument('--ovmf-vars',required=True,type=Path)
     p.add_argument('--memory',type=int,default=2200)
+    p.add_argument('--terminal-qa',action='store_true')
     a=p.parse_args()
     if not 1024<=a.memory<=4096:p.error('memory must be 1024–4096 MiB')
     run(a)

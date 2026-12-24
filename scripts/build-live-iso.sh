@@ -75,6 +75,7 @@ for name in veyra-compositor veyra-installer veyra-files veyra-settings veyra-mo
   [[ -f "$bins/$name" && ! -L "$bins/$name" ]] || exit 1
   install -m 0755 "$bins/$name" "$root/opt/veyra/bin/$name"
 done
+bash scripts/install-terminal-files.sh "$root"
 cp -R crates/veyra-ui/assets/colloid-core "$root/opt/veyra/colloid-core"
 (cd "$root/opt/veyra/colloid-core"; find . -type f -print0 | sort -z | xargs -0 sha256sum >../colloid-core.sha256; mv ../colloid-core.sha256 SHA256SUMS)
 install -Dm0644 crates/veyra-ui/assets/inter/LICENSE.txt "$root/opt/veyra/licenses/Inter-LICENSE.txt"
