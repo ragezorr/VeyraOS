@@ -1,0 +1,50 @@
+name: VeyraOS Live ISO UEFI smoke
+on:
+  push:
+    branches: [iso-smoke]
+  workflow_dispatch:
+    inputs:
+      artifact_run:
+        description: 'Completed Live ISO build run ID'
+        required: true
+        type: string
+permissions:
+  contents: read
+  actions: read
+jobs:
+  boot-live:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Install isolated virtual machine tooling
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf ffmpeg
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: veyraos-live-development-iso
+          run-id: ${{ inputs.artifact_run || '51591400229' }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: target/ci-live-artifact
+      - name: Boot actual ISO through UEFI, keyboard, pointer and Dock glass
+        shell: bash
+        run: |
+          (cd target/ci-live-artifact; sha256sum --check SHA256SUMS)
+          iso=$(find target/ci-live-artifact -maxdepth 1 -type f -name '*.iso' -print -quit)
+          test -n "$iso"
+          test -f /usr/share/OVMF/OVMF_CODE_4M.fd
+          test -f /usr/share/OVMF/OVMF_VARS_4M.fd
+          python tests/native_drm_vm_smoke.py --iso "$iso" --ovmf-code /usr/share/OVMF/OVMF_CODE_4M.fd --ovmf-vars /usr/share/OVMF/OVMF_VARS_4M.fd --out target/ci-live-acceptance --memory 3000 --require-glass
+          ffmpeg -hide_banner -loglevel error -i target/ci-live-acceptance/03-pointer.ppm target/ci-live-acceptance/live-uefi.png
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: veyra-live-uefi-proof
+          path: |
+            target/ci-live-acceptance/acceptance.json
+            target/ci-live-acceptance/serial.log
+            target/ci-live-acceptance/qemu.log
+            target/ci-live-acceptance/live-uefi.png
+          if-no-files-found: warn
+          retention-days: 3
