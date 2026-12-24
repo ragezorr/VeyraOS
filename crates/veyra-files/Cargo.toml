@@ -1,0 +1,23 @@
+[package]
+name = "veyra-files"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+flate2 = "=1.1.11"
+crc32fast = "=1.5.6"
+smithay-client-toolkit = { version = "=0.19.2", default-features = false, features = ["xkbcommon"] }
+wayland-client = "=0.31.15"
+tiny-skia = "=0.11.4"
+veyra-ui = { path = "../veyra-ui" }
+veyra-shell = { path = "../veyra-shell" }
+
+tempfile = "3"
+
+libc = "=0.2.191"
+
+jpeg-decoder = { version = "=0.3.2", default-features = false }
+
+# Already pinned in the workspace; authenticates the private optional PDF bundle.
+sha2 = "=0.10.9"

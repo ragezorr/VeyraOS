@@ -1,0 +1,37 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/veyra-compositor",
+    "crates/veyra-files",
+    "crates/veyra-installer",
+    "crates/veyra-monitor",
+    "crates/veyra-notes",
+    "crates/veyra-settings",
+    "crates/veyra-shell",
+    "crates/veyra-ui",
+]
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+rust-version = "1.85"
+
+# Keep development diagnostics without running the per-frame vector rasterizer
+# unoptimized. This does not change the renderer, vectors, or glass parameters.
+[profile.dev.package.tiny-skia]
+opt-level = 2
+
+[profile.dev.package.tiny-skia-path]
+opt-level = 2
+
+[profile.dev.package.veyra-shell]
+opt-level = 2
+
+[profile.dev.package.fontdue]
+opt-level = 2
+
+# Native app RGBA conversion and text compositing are hot loops even in debug.
+[profile.dev.package.veyra-ui]
+opt-level = 2
+
+[profile.dev.package.veyra-installer]
+opt-level = 2

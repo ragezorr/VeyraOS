@@ -1,0 +1,13 @@
+[package]
+name = "veyra-settings"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+libc = "0.2"
+smithay-client-toolkit = { version = "=0.19.2", default-features = false, features = ["xkbcommon"] }
+wayland-client = "=0.31.15"
+veyra-ui = { path = "../veyra-ui" }
+veyra-shell = { path = "../veyra-shell" }
+tiny-skia = "=0.11.4"

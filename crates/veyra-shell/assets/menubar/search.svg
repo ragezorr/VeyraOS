@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 14 14" fill="none" stroke="#fff" stroke-linecap="round">
+  <title>Search</title>
+  <circle id="lens" cx="5.98" cy="5.98" r="4.56" stroke-width="1.61"/>
+  <path id="handle" d="M 9.24 9.24 L 12.6 12.61" stroke-width="1.64"/>
+</svg>

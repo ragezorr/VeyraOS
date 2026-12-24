@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor">
+  <title>Microphone</title>
+  <rect x="8.4" y="2.0" width="7.2" height="12.8" rx="3.6" fill="currentColor"/>
+  <path d="M 5.1 11 L 5.1 12.1 C 5.1 16.1 8.1 19 12 19 C 15.9 19 18.9 16.1 18.9 12.1 L 18.9 11 M 12 19.3 L 12 22 M 8.5 22 L 15.5 22" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

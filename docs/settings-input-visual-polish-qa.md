@@ -1,0 +1,10 @@
+# Settings / input source visual revision — QA, 2026-12-23
+
+Controls reference and dimensions: `docs/settings-native-controls-20261223.md`. Input menu reference: official Apple Pages image archived as `target/input-visual-polish-20261223/reference-input-menu.png`; screenshot date Tue 1 Apr, version not proven macOS 27. Current independent TechPP Golden Gate example is single-source only (`reference-mac27-single-source.webp`), not proof of multi-source glyphs. New 22×16 badge with US/РУ/УК and leading menu badges is an adaptation; no claim of exact macOS 27 multi-source pixels. Lock treatment unchanged.
+
+Validation in `target/input-visual-polish-20261223`:
+- Cargo check, 631 unit tests passing, 22 ignored, workspace build passed (offline).
+- Input Sources real XKB guest + native Notes, light 1× and dark 2×: PASS. Menu, positional check, physical keys, blocked input while locked, persistent Settings and restart: PASS. Initial two Xvfb tests failed due automatic display-number race, retried with distinct explicit isolated displays and passed. Native settings dark 2× still maximize after initial oversized window, as prior known issue.
+- Dock native settings light and dark 1×: all five real controls, pointer and keyboard, save and restart: PASS.
+- Settings/Control Center light 1× private fixture roundtrip tested audio/output/input and brightness confirmed values, disabled radios; PASS. No real host hardware changes. 2× rendering of shared control sizes tested in Rust; live 2× input settings tested, not claiming full hardware pages 2× on this pass.
+- Board `Veyra-controls-comparison.png`, actual captured pixels, reference source clearly marked. User launch confirmed compositor hash 781d5b663a1d327970da2ec4b0cf3ebfee91214c0902c3fd1eb2b2ec0e9b2645; settings hash 269c597719d0c24f005358689ff1b62f1b305737e0afcae31fcf72ef79329e36; Colloid four icons, audio-live, supervisor, GPU glass, actual 1000×670 frame. Previous nested process only had closed Settings; no host restart. Cleanup older reproducible incremental cache reclaimed ~2 GiB without deleting source or baseline executables.

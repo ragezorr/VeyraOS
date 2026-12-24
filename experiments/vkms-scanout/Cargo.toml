@@ -1,0 +1,11 @@
+[package]
+name = "veyra-vkms-scanout"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+drm = "=0.14.1"
+libc = "=0.2.191"

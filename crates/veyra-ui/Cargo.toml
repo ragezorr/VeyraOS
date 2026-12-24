@@ -1,0 +1,11 @@
+[package]
+name = "veyra-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+libc = "0.2"
+tiny-skia = "=0.11.4"
+fontdue = { version = "=0.9.5", default-features = false, features = ["std"] }
+tempfile = "3"

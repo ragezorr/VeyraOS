@@ -1,0 +1,14 @@
+[package]
+name = "veyra-monitor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+smithay-client-toolkit = { version = "=0.19.2", default-features = false }
+wayland-client = "=0.31.15"
+libc = "=0.2.191"
+veyra-ui = { path = "../veyra-ui" }
+
+[dev-dependencies]
+tempfile = "3"

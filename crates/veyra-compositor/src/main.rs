@@ -1,0 +1,105 @@
+mod app_switcher;
+mod arrange_popup;
+mod audio_brightness;
+mod audio_devices;
+mod bluetooth_devices;
+mod clock_status;
+mod desktop_policy;
+mod desktop_render;
+mod dock_damage;
+mod dock_glass;
+mod dock_launch;
+mod dock_motion;
+mod downloads_stack;
+mod dock_visibility;
+mod dock_persistence;
+mod dock_trash;
+mod external_dock;
+mod kms_preflight;
+mod nested;
+mod network_bus;
+mod network_fixture;
+mod notification_history;
+mod notification_icons;
+mod notification_motion;
+mod notification_service;
+mod notification_sound;
+mod overview_render;
+mod popup_glass;
+mod power_status;
+mod radio_controls;
+mod redraw_policy;
+mod service_command;
+mod session_render;
+mod session_auth;
+mod session_end;
+mod session_layout;
+mod spaces;
+mod spaces_layout;
+mod spotlight_apps;
+mod spotlight_files;
+mod spotlight_search;
+mod state;
+mod system_controls;
+mod wifi_control;
+mod wifi_status;
+mod window_motion;
+mod window_overview;
+mod window_resize;
+
+fn main() -> std::process::ExitCode {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.len() == 1 && args[0] == "--setup-auth" {
+        return match session_auth::setup() {
+            Ok(())=>std::process::ExitCode::SUCCESS,
+            Err(err)=>{eprintln!("Veyra auth setup: {err}");std::process::ExitCode::FAILURE}
+        };
+    }
+    if args.len() == 1 && args[0] == "--kms-preflight" {
+        return match kms_preflight::run() {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("Veyra KMS preflight: cannot read DRM sysfs inventory: {err}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
+    if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
+        println!(
+            "veyra-compositor [--desktop [--open-files | --open-settings | --open-installer] | --kms-preflight | --setup-auth]
+
+  No arguments      Start the nested compositor
+  --desktop         Start the nested desktop with a Dock
+  --open-files      Open Files immediately in the nested desktop
+  --open-settings   Open Settings immediately in the nested desktop
+  --open-installer  Open the bundled installer in a live demo session
+  VEYRA_SYSTEM_CONTROLS=live  Opt in to host Control Center writes on user input
+  --kms-preflight   Report DRM cards and advertised modes without opening DRM devices\n  --setup-auth      Create a separate Veyra session password in a local terminal (never host login)"
+        );
+        return std::process::ExitCode::SUCCESS;
+    }
+    let open_files = args.len() == 2 && args[0] == "--desktop" && args[1] == "--open-files";
+    let open_settings = args.len() == 2 && args[0] == "--desktop" && args[1] == "--open-settings";
+    let open_installer=args.len()==2&&args[0]=="--desktop"&&args[1]=="--open-installer";
+    let desktop = open_files || open_settings || open_installer || (args.len() == 1 && args[0] == "--desktop");
+    if !desktop && !args.is_empty() {
+        eprintln!("Usage: veyra-compositor [--desktop [--open-files | --open-settings | --open-installer] | --kms-preflight | --setup-auth]");
+        return std::process::ExitCode::from(2);
+    }
+    // Explicit private artwork is loaded once, before any desktop frame.
+    // Disabled/default sessions perform no icon-pack traversal.
+    if desktop {
+        veyra_ui::colloid_icons::preload();
+    }
+    match nested::run(desktop, open_files, open_settings,open_installer) {
+        Ok(Some(session_end::Action::Restart)) => {
+            println!("VEYRA_NESTED_OUTCOME=restart");
+            std::process::ExitCode::from(session_end::RESTART_EXIT_CODE)
+        }
+        Ok(_) => std::process::ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("Veyra: {err}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}

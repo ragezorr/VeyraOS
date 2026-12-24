@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor">
+  <title>Keyboard</title>
+  <rect x="1.8" y="5.4" width="20.4" height="13.2" rx="2.4" fill="none" stroke="currentColor" stroke-width="1.7"/>
+  <rect x="4.7" y="8.3" width="2.3" height="1.55" rx="0.45" fill="currentColor"/>
+  <rect x="8.8" y="8.3" width="2.3" height="1.55" rx="0.45" fill="currentColor"/>
+  <rect x="12.9" y="8.3" width="2.3" height="1.55" rx="0.45" fill="currentColor"/>
+  <rect x="17" y="8.3" width="2.3" height="1.55" rx="0.45" fill="currentColor"/>
+  <rect x="4.7" y="11.5" width="2.3" height="1.55" rx="0.45" fill="currentColor"/>
+  <rect x="8.8" y="11.5" width="2.3" height="1.55" rx="0.45" fill="currentColor"/>
+  <rect x="12.9" y="11.5" width="2.3" height="1.55" rx="0.45" fill="currentColor"/>
+  <rect x="17" y="11.5" width="2.3" height="1.55" rx="0.45" fill="currentColor"/>
+  <rect x="4.7" y="14.7" width="2.3" height="1.55" rx="0.45" fill="currentColor"/>
+  <rect x="8.8" y="14.7" width="6.4" height="1.55" rx="0.45" fill="currentColor"/>
+  <rect x="17" y="14.7" width="2.3" height="1.55" rx="0.45" fill="currentColor"/>
+</svg>

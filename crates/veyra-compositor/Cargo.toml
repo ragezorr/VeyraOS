@@ -1,0 +1,19 @@
+[package]
+name = "veyra-compositor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+smithay = { version = "=0.7.0", default-features = false, features = ["backend_winit", "desktop", "wayland_frontend"] }
+winit = { version = "0.30", default-features = false, features = ["wayland", "wayland-dlopen", "x11"] }
+tempfile = "3"
+libc = "0.2"
+calloop = { version = "=0.14.4", features = ["signals"] }
+tiny-skia = "=0.11.4"
+resvg = { version = "=0.45.1", default-features = false }
+roxmltree = "=0.20.0"
+
+veyra-shell = { path = "../veyra-shell" }
+veyra-ui = { path = "../veyra-ui" }
+veyra-files = { path = "../veyra-files" }

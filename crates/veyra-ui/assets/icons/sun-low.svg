@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor">
+  <title>Sun Low</title>
+  <circle cx="12" cy="12" r="4.9" fill="currentColor"/>
+  <circle cx="21.5" cy="12.0" r="1.05" fill="currentColor"/>
+  <circle cx="18.718" cy="18.718" r="1.05" fill="currentColor"/>
+  <circle cx="12.0" cy="21.5" r="1.05" fill="currentColor"/>
+  <circle cx="5.282" cy="18.718" r="1.05" fill="currentColor"/>
+  <circle cx="2.5" cy="12.0" r="1.05" fill="currentColor"/>
+  <circle cx="5.282" cy="5.282" r="1.05" fill="currentColor"/>
+  <circle cx="12.0" cy="2.5" r="1.05" fill="currentColor"/>
+  <circle cx="18.718" cy="5.282" r="1.05" fill="currentColor"/>
+</svg>

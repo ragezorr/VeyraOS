@@ -1,0 +1,807 @@
+//! Native vector transcription of the approved V41 symbols:
+//! v33-art-folder / doc / photo / box and i-photo / more / list / grid.
+use std::{cell::RefCell, collections::HashMap, ffi::OsStr, path::Path as FsPath};
+use tiny_skia::{
+    Color, FillRule, GradientStop, LineCap, LineJoin, LinearGradient, Paint, Path, PathBuilder,
+    Pixmap, PixmapPaint, Point, SpreadMode, Stroke, Transform,
+};
+use veyra_ui::{
+    Box2, ChromePalette, Painter,
+    file_art::{self, FileArt},
+};
+
+use super::{rounded_distance, shadow_coverage};
+
+#[path = "icons/finder_toolbar.rs"]
+pub mod finder_toolbar;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Art {
+    Folder,
+    Document,
+    Photo,
+    Archive,
+}
+
+impl Art {
+    pub fn for_entry(name: &str, folder: bool) -> Self {
+        if folder {
+            return Self::Folder;
+        }
+        let name = name.to_ascii_lowercase();
+        let extension = name.rsplit_once('.').map(|(_, s)| s).unwrap_or("");
+        if matches!(
+            extension,
+            "png"
+                | "apng"
+                | "jpg"
+                | "jpeg"
+                | "webp"
+                | "gif"
+                | "bmp"
+                | "tif"
+                | "tiff"
+                | "svg"
+                | "avif"
+                | "heic"
+                | "jxl"
+        ) {
+            Self::Photo
+        } else if matches!(
+            extension,
+            "zip"
+                | "7z"
+                | "rar"
+                | "tar"
+                | "gz"
+                | "bz2"
+                | "xz"
+                | "zst"
+                | "tgz"
+                | "tbz"
+                | "tbz2"
+                | "txz"
+        ) {
+            Self::Archive
+        } else {
+            Self::Document
+        }
+    }
+}
+
+/// Old approved semantic artwork is kept independently. New category art
+/// comes from the shared explicitly selected Colloid pack, never inferred
+/// from a localized/truncated display label or arbitrary folder basename.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct EntryArtwork {
+    legacy: Art,
+    themed: Option<FileArt>,
+    kind: FileArt,
+}
+impl EntryArtwork {
+    pub(crate) fn legacy(name: &str, folder: bool) -> Self {
+        Self {
+            legacy: Art::for_entry(name, folder),
+            themed: None,
+            kind: file_art::classify(OsStr::new(name), folder, false, None),
+        }
+    }
+    pub(crate) fn observed(
+        display: &str,
+        name: &OsStr,
+        folder: bool,
+        executable: bool,
+        path: Option<&FsPath>,
+    ) -> Self {
+        Self::classified(
+            display,
+            name,
+            folder,
+            executable,
+            path,
+            veyra_ui::colloid_icons::enabled(),
+        )
+    }
+    fn classified(
+        display: &str,
+        name: &OsStr,
+        folder: bool,
+        executable: bool,
+        path: Option<&FsPath>,
+        enabled: bool,
+    ) -> Self {
+        let mut result = Self::legacy(display, folder);
+        result.kind = file_art::classify(name, folder, executable, None);
+        if enabled {
+            result.themed = Some(if folder {
+                file_art::classify(name, true, executable, path)
+            } else {
+                result.kind
+            });
+        }
+        result
+    }
+    pub(crate) fn kind_label(name: &OsStr, folder: bool, executable: bool) -> &'static str {
+        Self::label_for(file_art::classify(name, folder, executable, None))
+    }
+    fn label_for(kind: FileArt) -> &'static str {
+        // Extension/observed executable metadata, not MIME verification.
+        match kind {
+            FileArt::Folder(_) => "Папка",
+            FileArt::Generic => "Файл",
+            FileArt::Text => "Текст",
+            FileArt::Code => "Код",
+            FileArt::Image => "Изображение",
+            FileArt::Pdf => "PDF",
+            FileArt::Archive => "Архив",
+            FileArt::Package => "Пакет",
+            FileArt::Audio => "Аудио",
+            FileArt::Video => "Видео",
+            FileArt::OfficeDocument => "Документ",
+            FileArt::Spreadsheet => "Таблица",
+            FileArt::Presentation => "Презентация",
+            FileArt::Executable => "Программа",
+            FileArt::DesktopEntry => "Ярлык",
+            FileArt::Font => "Шрифт",
+            FileArt::DiskImage => "Образ диска",
+        }
+    }
+    pub(crate) fn label(self) -> &'static str {
+        Self::label_for(self.kind)
+    }
+}
+pub(crate) fn try_themed(
+    p: &mut Painter<'_>,
+    b: Box2,
+    art: EntryArtwork,
+    scale: u32,
+    dark: bool,
+) -> bool {
+    art.themed
+        .is_some_and(|art| file_art::paint_file_art(p.pixmap_mut(), b, scale, dark, art))
+}
+pub(crate) fn file(p: &mut Painter<'_>, b: Box2, art: EntryArtwork, scale: u32, dark: bool) {
+    if !try_themed(p, b, art, scale, dark) {
+        legacy_file(p, b, art.legacy, scale);
+    }
+}
+/// Worker already decoded the actual image and resized it aspect-fit to
+/// physical icon-box pixels. Blit at identity scale, center it, preserve
+/// genuine transparent content; no artificial cover, stretch, or plate.
+pub(crate) fn thumbnail(p: &mut Painter<'_>, b: Box2, image: &Pixmap, scale: u32) -> bool {
+    let width = (b.w * scale as f32).round() as u32;
+    let height = (b.h * scale as f32).round() as u32;
+    if width == 0 || height == 0 || image.width() > width || image.height() > height {
+        return false;
+    }
+    let x = (b.x * scale as f32).round() as i32 + ((width - image.width()) / 2) as i32;
+    let y = (b.y * scale as f32).round() as i32 + ((height - image.height()) / 2) as i32;
+    p.pixmap_mut().draw_pixmap(
+        x,
+        y,
+        image.as_ref(),
+        &PixmapPaint::default(),
+        Transform::identity(),
+        None,
+    );
+    true
+}
+
+fn rgba(hex: u32, a: u8) -> Color {
+    Color::from_rgba8((hex >> 16) as u8, (hex >> 8) as u8, hex as u8, a)
+}
+fn path(f: impl FnOnce(&mut PathBuilder)) -> Path {
+    let mut p = PathBuilder::new();
+    f(&mut p);
+    p.finish().expect("nonempty static V41 paths")
+}
+fn rounded(x: f32, y: f32, w: f32, h: f32, r: f32) -> Path {
+    let r = r.min(w / 2.).min(h / 2.);
+    let k = r * 0.5522848;
+    path(|p| {
+        p.move_to(x + r, y);
+        p.line_to(x + w - r, y);
+        p.cubic_to(x + w - r + k, y, x + w, y + r - k, x + w, y + r);
+        p.line_to(x + w, y + h - r);
+        p.cubic_to(x + w, y + h - r + k, x + w - r + k, y + h, x + w - r, y + h);
+        p.line_to(x + r, y + h);
+        p.cubic_to(x + r - k, y + h, x, y + h - r + k, x, y + h - r);
+        p.line_to(x, y + r);
+        p.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
+        p.close();
+    })
+}
+fn circle(x: f32, y: f32, r: f32) -> Path {
+    path(|p| p.push_circle(x, y, r))
+}
+fn fill(p: &mut Pixmap, shape: &Path, color: Color, tf: Transform) {
+    let mut paint = Paint::default();
+    paint.set_color(color);
+    p.fill_path(shape, &paint, FillRule::Winding, tf, None);
+}
+fn stroke(p: &mut Pixmap, shape: &Path, color: Color, width: f32, round: bool, tf: Transform) {
+    let mut paint = Paint::default();
+    paint.set_color(color);
+    p.stroke_path(
+        shape,
+        &paint,
+        &Stroke {
+            width,
+            line_cap: if round { LineCap::Round } else { LineCap::Butt },
+            line_join: if round {
+                LineJoin::Round
+            } else {
+                LineJoin::Miter
+            },
+            ..Stroke::default()
+        },
+        tf,
+        None,
+    );
+}
+fn gradient(p: &mut Pixmap, shape: &Path, stops: &[(f32, u32, u8)], tf: Transform) {
+    let b = shape.bounds();
+    if let Some(shader) = LinearGradient::new(
+        Point::from_xy(0., b.top()),
+        Point::from_xy(0., b.bottom()),
+        stops
+            .iter()
+            .map(|&(t, c, a)| GradientStop::new(t, rgba(c, a)))
+            .collect(),
+        SpreadMode::Pad,
+        Transform::identity(),
+    ) {
+        p.fill_path(
+            shape,
+            &Paint {
+                shader,
+                ..Paint::default()
+            },
+            FillRule::Winding,
+            tf,
+            None,
+        );
+    }
+}
+
+fn folder(p: &mut Pixmap, t: Transform) {
+    let back = path(|p| {
+        p.move_to(5., 17.);
+        p.cubic_to(5., 14.79, 6.79, 13., 9., 13.);
+        p.line_to(25., 13.);
+        p.cubic_to(28., 13., 29., 17., 32., 17.);
+        p.line_to(54., 17.);
+        p.cubic_to(56.76, 17., 59., 19.24, 59., 22.);
+        p.line_to(59., 47.);
+        p.cubic_to(59., 49.76, 56.76, 52., 54., 52.);
+        p.line_to(10., 52.);
+        p.cubic_to(7.24, 52., 5., 49.76, 5., 47.);
+        p.close();
+    });
+    gradient(p, &back, &[(0., 0x8ad9fa, 255), (1., 0x2599dc, 255)], t);
+    stroke(p, &back, rgba(0x3186b8, 150), 1., false, t);
+    let crease = path(|p| {
+        p.move_to(8., 19.);
+        p.cubic_to(8., 17.90, 8.90, 17., 10., 17.);
+        p.line_to(25., 17.);
+        p.cubic_to(28., 17., 29., 21., 32., 21.);
+        p.line_to(55., 21.);
+    });
+    stroke(p, &crease, rgba(0xbfeaff, 148), 1.25, true, t);
+    let front = rounded(5., 23., 54., 29., 5.);
+    gradient(
+        p,
+        &front,
+        &[
+            (0., 0x7ad2f7, 255),
+            (0.12, 0x66c6f3, 255),
+            (1., 0x35a4e7, 255),
+        ],
+        t,
+    );
+    stroke(p, &front, rgba(0x3395ca, 160), 0.85, false, t);
+    stroke(
+        p,
+        &path(|p| {
+            p.move_to(9., 27.);
+            p.line_to(55., 27.);
+        }),
+        rgba(0xbdeaff, 140),
+        1.2,
+        true,
+        t,
+    );
+}
+
+fn sheet(p: &mut Pixmap, t: Transform, archive: bool) {
+    let t = t.pre_concat(Transform::from_row(1., 0., 0., 0.92, 0., 4.16));
+    let shell = path(|p| {
+        p.move_to(17., 7.);
+        p.line_to(37., 7.);
+        p.line_to(48., 18.);
+        p.line_to(48., 49.);
+        p.cubic_to(48., 50.66, 46.66, 52., 45., 52.);
+        p.line_to(17., 52.);
+        p.cubic_to(15.34, 52., 14., 50.66, 14., 49.);
+        p.line_to(14., 10.);
+        p.cubic_to(14., 8.34, 15.34, 7., 17., 7.);
+        p.close();
+    });
+    let (top, bottom, edge, fold) = if archive {
+        (0xfff9e9, 0xe8e4da, 0xa39b8e, 0xddd6c8)
+    } else {
+        (0xffffff, 0xe5edf6, 0x8f9eb0, 0xcdd8e5)
+    };
+    gradient(p, &shell, &[(0., top, 255), (1., bottom, 255)], t);
+    stroke(p, &shell, rgba(edge, 255), 1., false, t);
+    let fold_path = path(|p| {
+        p.move_to(37., 7.);
+        p.line_to(37., 15.);
+        p.cubic_to(37., 16.66, 38.34, 18., 40., 18.);
+        p.line_to(48., 18.);
+    });
+    fill(p, &fold_path, rgba(fold, 255), t);
+    stroke(p, &fold_path, rgba(edge, 255), 1., false, t);
+    if archive {
+        let zipped = path(|p| {
+            for i in 0..9 {
+                let y = 8. + 3. * i as f32;
+                p.move_to(30., y);
+                p.line_to(30., y + 2.);
+            }
+        });
+        stroke(p, &zipped, rgba(0x968461, 255), 2., false, t);
+        let tab = path(|p| {
+            p.move_to(28., 29.);
+            p.line_to(33., 29.);
+            p.line_to(33., 37.);
+            p.cubic_to(33., 38.10, 32.10, 39., 31., 39.);
+            p.line_to(30., 39.);
+            p.cubic_to(28.90, 39., 28., 38.10, 28., 37.);
+            p.close();
+        });
+        fill(p, &tab, rgba(0xad965f, 255), t);
+        stroke(p, &tab, rgba(0x937b52, 255), 0.8, false, t);
+        stroke(
+            p,
+            &path(|p| {
+                p.move_to(30., 36.);
+                p.line_to(31., 36.);
+            }),
+            rgba(0xeee8d8, 255),
+            1.,
+            true,
+            t,
+        );
+    } else {
+        let rules = path(|p| {
+            for (y, x) in [(23., 40.), (28., 40.), (33., 40.), (38., 35.)] {
+                p.move_to(21., y);
+                p.line_to(x, y);
+            }
+        });
+        stroke(p, &rules, rgba(0x7d8ca3, 204), 1.4, true, t);
+        stroke(
+            p,
+            &path(|p| {
+                p.move_to(21., 45.);
+                p.line_to(29., 45.);
+            }),
+            rgba(0x46769d, 255),
+            1.7,
+            true,
+            t,
+        );
+    }
+}
+
+fn photo(p: &mut Pixmap, t: Transform) {
+    let t = t.pre_concat(Transform::from_translate(0., 2.));
+    let frame = rounded(8., 13., 48., 37., 4.);
+    fill(p, &frame, rgba(0xf0f5fb, 255), t);
+    stroke(p, &frame, rgba(0x8190a0, 255), 1., false, t);
+    fill(p, &rounded(12., 17., 40., 28., 2.), rgba(0xd7e0ed, 255), t);
+    let left = path(|p| {
+        p.move_to(12., 19.);
+        p.cubic_to(12., 17.90, 12.90, 17., 14., 17.);
+        p.line_to(25.5, 17.);
+        p.line_to(25.5, 45.);
+        p.line_to(14., 45.);
+        p.cubic_to(12.90, 45., 12., 44.10, 12., 43.);
+        p.close();
+    });
+    fill(p, &left, rgba(0x345d80, 255), t);
+    fill(p, &rounded(25.5, 17., 13., 28., 0.), rgba(0x937a9b, 255), t);
+    let right = path(|p| {
+        p.move_to(38.5, 17.);
+        p.line_to(50., 17.);
+        p.cubic_to(51.10, 17., 52., 17.90, 52., 19.);
+        p.line_to(52., 43.);
+        p.cubic_to(52., 44.10, 51.10, 45., 50., 45.);
+        p.line_to(38.5, 45.);
+        p.close();
+    });
+    fill(p, &right, rgba(0xe5a587, 255), t);
+    stroke(
+        p,
+        &path(|p| {
+            p.move_to(13., 18.);
+            p.line_to(51., 18.);
+        }),
+        rgba(0xffffff, 77),
+        1.,
+        false,
+        t,
+    );
+}
+
+type ArtCache = HashMap<(Art, u32, u32), Pixmap>;
+thread_local! {
+    static CACHE:RefCell<ArtCache>=RefCell::new(HashMap::new());
+}
+
+fn legacy_file(p: &mut Painter<'_>, b: Box2, art: Art, scale: u32) {
+    let (w, h) = (
+        (b.w * scale as f32).round() as u32,
+        (b.h * scale as f32).round() as u32,
+    );
+    if w == 0 || h == 0 {
+        return;
+    }
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        // Only the fixed grid/list/preview sizes normally enter this cache.
+        if cache.len() > 80 {
+            cache.clear();
+        }
+        let icon = cache.entry((art, w, h)).or_insert_with(|| {
+            let mut px = Pixmap::new(w, h).expect("bounded V41 icon size");
+            let scale = (w as f32 / 64.).min(h as f32 / 56.);
+            let t = Transform::from_row(
+                scale,
+                0.,
+                0.,
+                scale,
+                (w as f32 - 64. * scale) / 2.,
+                (h as f32 - 56. * scale) / 2.,
+            );
+            match art {
+                Art::Folder => folder(&mut px, t),
+                Art::Photo => photo(&mut px, t),
+                Art::Document => sheet(&mut px, t, false),
+                Art::Archive => sheet(&mut px, t, true),
+            }
+            px
+        });
+        p.pixmap_mut().draw_pixmap(
+            (b.x * scale as f32).round() as i32,
+            (b.y * scale as f32).round() as i32,
+            icon.as_ref(),
+            &PixmapPaint::default(),
+            Transform::identity(),
+            None,
+        );
+    });
+}
+
+/// Source-over mix of a translucent V41 toolbar state into its glass.
+pub fn toolbar_state(p: &mut Painter<'_>, r: Box2, color: u32, alpha: u8, scale: u32) {
+    if r.w > 0. && r.h > 0. {
+        fill(
+            p.pixmap_mut(),
+            &rounded(r.x, r.y, r.w, r.h, 999.),
+            rgba(color, alpha),
+            Transform::from_scale(scale as f32, scale as f32),
+        );
+    }
+}
+
+pub fn toolbar_divider(p: &mut Painter<'_>, x: f32, y: f32, color: u32, alpha: u8, scale: u32) {
+    fill(
+        p.pixmap_mut(),
+        &rounded(x, y, 1., 15., 0.),
+        rgba(color, alpha),
+        Transform::from_scale(scale as f32, scale as f32),
+    );
+}
+
+#[derive(Clone, Copy)]
+pub enum ToolbarCapsule {
+    Buttons,
+    Search { focused: bool },
+}
+
+fn capsule_distance(r: Box2, x: f32, y: f32) -> f32 {
+    let radius = r.w.min(r.h) * 0.5;
+    let qx = (x - r.x - r.w * 0.5).abs() - r.w * 0.5 + radius;
+    let qy = (y - r.y - r.h * 0.5).abs() - r.h * 0.5 + radius;
+    qx.max(0.).hypot(qy.max(0.)) + qx.max(qy).min(0.) - radius
+}
+
+fn toolbar_depth(pix: &mut Pixmap, r: Box2, color: [u8; 3], alpha: f32, inset: bool, scale: u32) {
+    let k = scale as f32;
+    let (w, h) = (pix.width() as usize, pix.height() as usize);
+    let x0 = ((r.x - 4.) * k).floor().max(0.) as usize;
+    let x1 = (((r.x + r.w + 4.) * k).ceil() as usize).min(w);
+    let y0 = ((r.y - 4.) * k).floor().max(0.) as usize;
+    let y1 = (((r.y + r.h + 4.) * k).ceil() as usize).min(h);
+    for py in y0..y1 {
+        for px in x0..x1 {
+            let x = (px as f32 + 0.5) / k;
+            let y = (py as f32 + 0.5) / k;
+            let d = capsule_distance(r, x, y);
+            let full = (0.5 - d * k).clamp(0., 1.);
+            if (!inset && full == 1.) || (inset && (full == 0. || d < -4.)) {
+                continue;
+            }
+            let shifted = capsule_distance(r, x, y - 1.);
+            // CSS 2px blur is a ~1px Gaussian. Normal-CDF approximation
+            // stays smooth across the narrow bounds and both raster scales.
+            let t = shifted.abs();
+            let q = (1. + 0.2316419 * t).recip();
+            let tail = (-0.5 * t * t).exp()
+                * 0.3989423
+                * q
+                * (0.31938153
+                    + q * (-0.35656378 + q * (1.781478 + q * (-1.821256 + q * 1.3302745))));
+            let shadow = if shifted < 0. { 1. - tail } else { tail };
+            let opacity = alpha
+                * if inset {
+                    full * (1. - shadow)
+                } else {
+                    (1. - full) * shadow
+                };
+            if opacity < 0.5 / 255. {
+                continue;
+            }
+            let index = (py * w + px) * 4;
+            for (c, part) in pix.data_mut()[index..index + 4]
+                .iter_mut()
+                .zip([color[0], color[1], color[2], 255])
+            {
+                *c = (f32::from(part) * opacity + f32::from(*c) * (1. - opacity)).round() as u8;
+            }
+        }
+    }
+}
+
+pub fn toolbar_capsule(p: &mut Painter<'_>, r: Box2, kind: ToolbarCapsule, dark: bool, scale: u32) {
+    if r.w <= 2. || r.h <= 2. {
+        return;
+    }
+    let tf = Transform::from_scale(scale as f32, scale as f32);
+    let pix = p.pixmap_mut();
+    let inset = matches!(kind, ToolbarCapsule::Search { .. }) && !dark;
+    let (shadow, alpha) = if dark {
+        ([2, 3, 7], 0.125)
+    } else {
+        ([22, 27, 37], 0.063)
+    };
+    if !inset {
+        toolbar_depth(pix, r, shadow, alpha, false, scale);
+    }
+    let shape = rounded(r.x, r.y, r.w, r.h, 999.);
+    if dark {
+        gradient(pix, &shape, &[(0., 0xffffff, 36), (1., 0xffffff, 19)], tf);
+    } else {
+        gradient(pix, &shape, &[(0., 0xffffff, 209), (1., 0xf7f7f9, 156)], tf);
+    }
+    if inset {
+        toolbar_depth(pix, r.inset(1.), shadow, alpha, true, scale);
+    }
+    let rim = if !dark && matches!(kind, ToolbarCapsule::Search { focused: true }) {
+        rgba(0x1675dc, 255)
+    } else if dark {
+        rgba(0xffffff, 25)
+    } else {
+        rgba(0x2f3039, 21)
+    };
+    let inside = rounded(r.x + 0.5, r.y + 0.5, r.w - 1., r.h - 1., 999.);
+    stroke(pix, &inside, rim, 1., false, tf);
+}
+
+/// Conflict-owned sheet, separate from toolbar / popup glass material.
+pub fn conflict_panel(p: &mut Painter<'_>, r: Box2, pal: ChromePalette, dark: bool, scale: u32) {
+    let k = scale as f32;
+    let tf = Transform::from_scale(k, k);
+    let px = p.pixmap_mut();
+    // Same analytic shadow as Quick Look, on a bounded halo. Leave the
+    // opaque interior untouched and preserve Files' premultiplied alpha.
+    let width = px.width() as usize;
+    let height = px.height() as usize;
+    let x0 = ((r.x - 12.) * k).floor().max(0.) as usize;
+    let y0 = ((r.y - 12.) * k).floor().max(0.) as usize;
+    let x1 = ((r.x + r.w + 12.) * k).ceil().min(width as f32) as usize;
+    let y1 = ((r.y + r.h + 16.) * k).ceil().min(height as f32) as usize;
+    let pixels = px.data_mut();
+    let strength = if dark { 0.51 } else { 0.28 };
+    for py in y0..y1 {
+        let y = (py as f32 + 0.5) / k;
+        for x_pixel in x0..x1 {
+            let x = (x_pixel as f32 + 0.5) / k;
+            // No shadow calculation over the central body that is repainted.
+            if x >= r.x + 16. && x < r.x + r.w - 16. && y >= r.y && y < r.y + r.h {
+                continue;
+            }
+            let coverage = shadow_coverage(rounded_distance(r, 16., x, y - 4.), 4.) * strength;
+            let offset = (py * width + x_pixel) * 4;
+            for channel in &mut pixels[offset..offset + 3] {
+                *channel = (f32::from(*channel) * (1. - coverage)).round() as u8;
+            }
+        }
+    }
+    let shape = rounded(r.x, r.y, r.w, r.h, 16.);
+    let [red, green, blue] = pal.card;
+    fill(px, &shape, Color::from_rgba8(red, green, blue, 255), tf);
+    let shape = rounded(r.x + 0.5, r.y + 0.5, r.w - 1., r.h - 1., 15.5);
+    let edge = if dark {
+        rgba(0xffffff, 28)
+    } else {
+        rgba(0x24252a, 19)
+    };
+    stroke(px, &shape, edge, 1., false, tf);
+}
+
+/// The existing file art with a small alert badge, drawn as vectors so it
+/// stays clean at fractional output scale and does not depend on a font.
+pub fn conflict_file(
+    p: &mut Painter<'_>,
+    x: f32,
+    y: f32,
+    art: EntryArtwork,
+    scale: u32,
+    dark: bool,
+) {
+    file(p, Box2::at(x, y, 40., 36.), art, scale, dark);
+    let tf = Transform::from_scale(scale as f32, scale as f32);
+    let shape = path(|p| {
+        p.move_to(x + 26., y + 20.5);
+        p.quad_to(x + 27., y + 19., x + 28., y + 20.5);
+        p.line_to(x + 34., y + 31.);
+        p.quad_to(x + 35., y + 33., x + 33., y + 33.);
+        p.line_to(x + 21., y + 33.);
+        p.quad_to(x + 19., y + 33., x + 20., y + 31.);
+        p.close();
+    });
+    let px = p.pixmap_mut();
+    gradient(px, &shape, &[(0., 0xffdd57, 255), (1., 0xe6a315, 255)], tf);
+    stroke(px, &shape, rgba(0xfff0a3, 255), 0.8, true, tf);
+    let mark = path(|p| {
+        p.move_to(x + 27., y + 24.);
+        p.line_to(x + 27., y + 28.);
+    });
+    stroke(px, &mark, rgba(0xffffff, 255), 1.25, true, tf);
+    fill(px, &circle(x + 27., y + 30., 0.7), rgba(0xffffff, 255), tf);
+}
+
+pub fn capsule(p: &mut Painter<'_>, r: Box2, dark: bool, scale: u32) {
+    let t = Transform::from_scale(scale as f32, scale as f32);
+    let shape = rounded(r.x + 0.5, r.y + 0.5, r.w - 1., r.h - 1., 999.);
+    let px = p.pixmap_mut();
+    if dark {
+        gradient(px, &shape, &[(0., 0xffffff, 36), (1., 0xffffff, 19)], t);
+        stroke(px, &shape, rgba(0xffffff, 25), 1., false, t);
+    } else {
+        gradient(px, &shape, &[(0., 0xffffff, 209), (1., 0xf7f7f9, 156)], t);
+        stroke(px, &shape, rgba(0x2f3039, 21), 1., false, t);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn shared_category_uses_raw_name_observed_kind_not_display_or_arbitrary_role() {
+        use std::os::unix::ffi::OsStrExt;
+        use veyra_ui::file_art::FolderRole;
+        let cases = [
+            ("IMG.PNG", FileArt::Image),
+            ("paper.pdf", FileArt::Pdf),
+            ("code.rs", FileArt::Code),
+            ("notes.txt", FileArt::Text),
+            ("archive.tar.xz", FileArt::Archive),
+            ("package.deb", FileArt::Package),
+            ("song.mp3", FileArt::Audio),
+            ("video.mkv", FileArt::Video),
+            ("report.docx", FileArt::OfficeDocument),
+            ("table.xlsx", FileArt::Spreadsheet),
+            ("slides.pptx", FileArt::Presentation),
+            ("app.desktop", FileArt::DesktopEntry),
+            ("font.ttf", FileArt::Font),
+            ("disk.iso", FileArt::DiskImage),
+            ("runnable.AppImage", FileArt::Executable),
+            ("unknown", FileArt::Generic),
+        ];
+        for (raw, expected) in cases {
+            let art = EntryArtwork::classified(
+                "Обрезанное имя…",
+                OsStr::new(raw),
+                false,
+                false,
+                None,
+                true,
+            );
+            assert_eq!(art.themed, Some(expected));
+            assert_eq!(art.legacy, Art::Document);
+            let off = EntryArtwork::classified(
+                "Обрезанное имя…",
+                OsStr::new(raw),
+                false,
+                false,
+                None,
+                false,
+            );
+            assert!(off.themed.is_none());
+            assert_eq!(off.label(), art.label());
+            assert_eq!(off.kind, expected);
+        }
+        let folder = EntryArtwork::classified(
+            "Documents",
+            OsStr::new("Documents"),
+            true,
+            false,
+            None,
+            true,
+        );
+        assert_eq!(folder.themed, Some(FileArt::Folder(FolderRole::Generic)));
+        let executable =
+            EntryArtwork::classified("tool", OsStr::new("tool"), false, true, None, true);
+        assert_eq!(executable.themed, Some(FileArt::Executable));
+        let raw = OsStr::from_bytes(b"invalid\xff.pdf");
+        let art = EntryArtwork::classified("invalid…", raw, false, false, None, true);
+        assert_eq!(art.themed, Some(FileArt::Pdf));
+    }
+    #[test]
+    fn disabled_pack_preserves_exact_old_icon_pixels_in_both_themes_and_scales() {
+        let fonts = veyra_ui::Fonts::load().unwrap();
+        for scale in [1, 2] {
+            for dark in [false, true] {
+                for (name, folder) in [
+                    ("Papers", true),
+                    ("note.txt", false),
+                    ("image.png", false),
+                    ("pack.zip", false),
+                ] {
+                    for (w, h) in [(70., 60.), (19., 17.), (40., 36.)] {
+                        let mut old = Painter::new(80, 72, scale, &fonts).unwrap();
+                        let mut now = Painter::new(80, 72, scale, &fonts).unwrap();
+                        let b = Box2::at(4., 5., w, h);
+                        legacy_file(&mut old, b, Art::for_entry(name, folder), scale);
+                        file(&mut now, b, EntryArtwork::legacy(name, folder), scale, dark);
+                        assert_eq!(old.finish().data(), now.finish().data());
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn real_thumbnail_identity_blit_is_centered_and_never_stretched_or_plated() {
+        let fonts = veyra_ui::Fonts::load().unwrap();
+        for scale in [1, 2] {
+            let mut p = Painter::new(74, 64, scale, &fonts).unwrap();
+            let bounds = Box2::at(5., 5., 64., 54.);
+            let mut actual = Pixmap::new(64 * scale, 24 * scale).unwrap();
+            actual.fill(Color::from_rgba8(42, 170, 99, 255));
+            assert!(thumbnail(&mut p, bounds, &actual, scale));
+            let output = p.finish();
+            let pixel = |x, y| output.pixel(x * scale, y * scale).unwrap();
+            assert_eq!(pixel(5, 20).green(), 170);
+            assert_eq!(pixel(68, 43).green(), 170);
+            assert_eq!(pixel(5, 19).alpha(), 0);
+            assert_eq!(pixel(5, 44).alpha(), 0);
+            assert_eq!(pixel(4, 20).alpha(), 0);
+            assert_eq!(pixel(69, 20).alpha(), 0);
+            let mut p = Painter::new(74, 64, scale, &fonts).unwrap();
+            let too_big = Pixmap::new(65 * scale, 24 * scale).unwrap();
+            assert!(!thumbnail(&mut p, bounds, &too_big, scale));
+            assert!(p.finish().data().iter().all(|&v| v == 0));
+        }
+    }
+    #[test]
+    fn category_uses_kind_and_filename_not_file_content() {
+        assert_eq!(Art::for_entry("image.PNG", false), Art::Photo);
+        assert_eq!(Art::for_entry("backup.tar.xz", false), Art::Archive);
+        assert_eq!(Art::for_entry("backup.zip", true), Art::Folder);
+        assert_eq!(Art::for_entry("README.txt", false), Art::Document);
+    }
+}

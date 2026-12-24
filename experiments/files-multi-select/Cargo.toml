@@ -1,0 +1,8 @@
+[package]
+name = "veyra-files-multi-select-experiment"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+
+[workspace]

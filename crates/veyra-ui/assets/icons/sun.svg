@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor">
+  <title>Sun</title>
+  <circle cx="12" cy="12" r="4.4" fill="none" stroke="currentColor" stroke-width="1.7"/>
+  <path d="M 19.200 12.000 L 22.600 12.000 M 17.091 17.091 L 19.495 19.495 M 12.000 19.200 L 12.000 22.600 M 6.909 17.091 L 4.505 19.495 M 4.800 12.000 L 1.400 12.000 M 6.909 6.909 L 4.505 4.505 M 12.000 4.800 L 12.000 1.400 M 17.091 6.909 L 19.495 4.505" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

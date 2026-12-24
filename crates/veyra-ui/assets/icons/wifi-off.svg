@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor">
+  <title>Wi-Fi Off</title>
+  <!-- Independent bands stop before the diagonal so it stays clean at 13px. -->
+  <path d="M 8.4 4.4 C 12.8 2.7 17.5 4.1 21 7.2 M 6.2 11.3 Q 6.9 10.6 7.6 10.4 M 13.1 9.0 Q 15.8 9.4 17.9 11.3" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>
+  <path d="M 9.0 15.7 Q 10.4 14.1 12 14.8 L 13.1 16 L 12.1 18.4 Q 11.7 18.9 11.3 18.4 Z"/>
+  <path d="M 3.5 3.5 L 20.5 20.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>
+</svg>

@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 18 14" fill="currentColor">
+  <title>wifi-medium</title>
+  <path d="M 1.4 4.15 C 3.523 2.349476 6.216295 1.361166 9 1.361166 C 11.783705 1.361166 14.477 2.349476 16.6 4.15" fill="none" stroke="currentColor" stroke-width="1.93" stroke-linecap="round" opacity="0.25"/>
+  <path d="M 4.25 7.15 C 5.58176 6.03517 7.263213 5.424284 9 5.424284 C 10.736787 5.424284 12.41824 6.03517 13.75 7.15" fill="none" stroke="currentColor" stroke-width="1.93" stroke-linecap="round" opacity="1"/>
+  <path d="M 6.6 9.55 C 7.95 8.3 10.05 8.3 11.4 9.55 Q 11.73 9.88 11.4 10.22 L 9.34 12.4 Q 9 12.78 8.66 12.4 L 6.6 10.22 Q 6.27 9.88 6.6 9.55 Z"/>
+</svg>

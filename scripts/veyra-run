@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Launch only the verified, versioned Veyra preview in the current desktop.
+set -euo pipefail
+base=$(dirname -- "$(readlink -f -- "$0")")
+case "${1:-}" in
+  ""|--desktop) args=(--desktop);;
+  --installer) args=(--desktop --open-installer);;
+  *) printf 'Usage: %s [--desktop|--installer]\n' "$0" >&2; exit 2;;
+esac
+# Preview packages never opt in to host hardware writes.
+export VEYRA_SYSTEM_CONTROLS=readonly
+exec "$base/bin/veyra-compositor" "${args[@]}"

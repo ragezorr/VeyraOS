@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor">
+  <title>Display settings sun</title>
+  <circle cx="12" cy="12" r="4.6" fill="currentColor"/>
+  <path d="M 20.0 12 L 22.0 12 M 17.7 17.7 L 19.1 19.1 M 12 20.0 L 12 22.0 M 6.3 17.7 L 4.9 19.1 M 4.0 12 L 2.0 12 M 6.3 6.3 L 4.9 4.9 M 12 4.0 L 12 2.0 M 17.7 6.3 L 19.1 4.9" fill="none" stroke="currentColor" stroke-width="2.0" stroke-linecap="round"/>
+</svg>

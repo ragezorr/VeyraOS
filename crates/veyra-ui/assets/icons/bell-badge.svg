@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor">
+  <title>Bell Badge</title>
+  <path d="M 12 2.4 C 8.1 2.4 5.5 5.2 5.5 9 L 5.5 11.9 Q 5.5 14.8 3.1 17.3 Q 2.2 18.5 3.8 18.5 L 20.2 18.5 Q 21.8 18.5 20.9 17.3 Q 18.5 14.8 18.5 11.9 L 18.5 9.4 C 15.4 9.4 13.1 7.4 13.1 4.1 L 13.3 2.6 Z M 9.1 20 C 9.3 21.5 10.5 22.5 12 22.5 C 13.5 22.5 14.7 21.5 14.9 20 Z" fill="currentColor"/>
+  <circle cx="18.5" cy="4.1" r="3.35" fill="currentColor"/>
+</svg>

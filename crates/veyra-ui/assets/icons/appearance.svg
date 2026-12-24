@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor">
+  <title>Appearance</title>
+  <circle cx="12" cy="12" r="9.5" fill="none" stroke="currentColor" stroke-width="1.7"/>
+  <path d="M 12 2.5 C 6.75 2.5 2.5 6.75 2.5 12 C 2.5 17.25 6.75 21.5 12 21.5 L 12 16.5 C 9.52 16.5 7.5 14.48 7.5 12 C 7.5 9.52 9.52 7.5 12 7.5 Z M 12 7.5 C 14.48 7.5 16.5 9.52 16.5 12 C 16.5 14.48 14.48 16.5 12 16.5 Z" fill="currentColor"/>
+</svg>

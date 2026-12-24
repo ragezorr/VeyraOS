@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 18 14" fill="#fff">
+  <title>Wi-Fi</title>
+  <!-- Two tangent cubic segments per arc, derived from V41 radii 11.75 and 7.4. -->
+  <path id="bands" d="M 1.4 4.15 C 3.523 2.349476 6.216295 1.361166 9 1.361166 C 11.783705 1.361166 14.477 2.349476 16.6 4.15 M 4.25 7.15 C 5.58176 6.03517 7.263213 5.424284 9 5.424284 C 10.736787 5.424284 12.41824 6.03517 13.75 7.15" fill="none" stroke="#fff" stroke-width="1.93" stroke-linecap="round"/>
+  <defs>
+    <path id="point" d="M 6.6 9.55 C 7.95 8.3 10.05 8.3 11.4 9.55 Q 11.73 9.88 11.4 10.22 L 9.34 12.4 Q 9 12.78 8.66 12.4 L 6.6 10.22 Q 6.27 9.88 6.6 9.55 Z"/>
+  </defs>
+  <!-- Smaller upper-rounded wedge on the menu bar; preserve popup master. -->
+  <path id="topbar-point" d="M 6.95 9.65 C 8.08 8.62 9.92 8.62 11.05 9.65 Q 11.34 9.94 11.02 10.28 L 9.43 11.94 Q 9 12.34 8.57 11.94 L 6.98 10.28 Q 6.66 9.94 6.95 9.65 Z"/>
+</svg>
