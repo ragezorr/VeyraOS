@@ -9,12 +9,12 @@ def terminal_qa(qmp, read, wait, capture, out, dims):
     text=read()
     x,y=map(int,re.findall(r"desktop spotlight anchor (\d+),(\d+)",text)[-1])
     offset=len(text)
-    def key(k):
-        qmp("send-key",{"keys":[{"type":"qcode","data":k}],"hold-time":100})
-        time.sleep(.30)
-    def type_text(value):
+    def key(k,delay=.30):
+        qmp("send-key",{"keys":[{"type":"qcode","data":k}],"hold-time":35})
+        time.sleep(delay)
+    def type_text(value,delay=.30):
         for char in value:
-            key({" ":"spc","-":"minus",";":"semicolon"}.get(char,char))
+            key({" ":"spc","-":"minus",";":"semicolon"}.get(char,char),delay)
     qmp("input-send-event",{"events":[
         {"type":"abs","data":{"axis":"x","value":round(x*32767/(dims[0]-1))}},
         {"type":"abs","data":{"axis":"y","value":round(y*32767/(dims[1]-1))}}]})
@@ -28,22 +28,22 @@ def terminal_qa(qmp, read, wait, capture, out, dims):
           re.search(r"spotlight results .*apps=1.*total=1",t[offset:]),"Unique packaged Terminal result",90)
     time.sleep(2); key("ret")
     wait(lambda t:"dock external mapped id=foot" in t[offset:] and
-          "dock external slot id=foot" in t[offset:],"Real terminal mapped and Dock slot",90)
+          "dock external slot id=foot" in t[offset:] and
+          t.rfind("native DRM frame presented")>t.rfind("dock external mapped id=foot"),"Real terminal mapped and Dock slot",90)
     time.sleep(2)
     capture("03-terminal")
     before=(out/"03-terminal.ppm").read_bytes()
-    type_text("id")
-    key("ret")
-    time.sleep(3)
-    type_text("echo veyra-terminal-ok")
-    key("ret")
-    time.sleep(3)
+    # Slow individual keys in software-emulated guests to avoid auto-repeat
+    # when a pageflip blocks input processing. Capture just the id result.
+    type_text("id",2)
+    key("ret",2)
+    time.sleep(6)
     capture("04-terminal-command")
     assert (out/"04-terminal-command.ppm").read_bytes()!=before
     mark=len(read())
-    type_text("exit")
-    key("ret")
+    type_text("exit",2)
+    key("ret",2)
     wait(lambda t:"dock external unmapped id=foot" in t[mark:] or
           "client surface unmapped" in t[mark:],"Real shell exit closed terminal",90)
     return {"spotlight":True,"dock_mapped":True,"shell_exit_unmapped":True,
-            "commands_typed":["id","echo veyra-terminal-ok","exit"],"physical_disks":False}
+            "commands_typed":["id","exit"],"physical_disks":False}
