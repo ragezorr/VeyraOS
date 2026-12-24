@@ -1,5 +1,6 @@
 //! Installer plan + private regular-file rehearsal. Never opens /dev or mounts.
 pub mod image;
+pub mod discovery;
 
 pub const SECTOR: u64 = 512;
 pub const MIB: u64 = 1024 * 1024;

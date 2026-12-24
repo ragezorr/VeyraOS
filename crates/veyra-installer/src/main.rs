@@ -106,10 +106,19 @@ fn main() -> std::process::ExitCode {
         image::rehearse(&c, |p| println!("installer phase={p:?}"))
             .map(|r| println!("REHEARSAL PASS {r:?}"))
             .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)
+    } else if args == ["--inspect-disks"] {
+        veyra_installer::discovery::inventory().map(|disks| {
+            println!("Read-only inventory; no device is authorized for installation");
+            for disk in disks {
+                println!("{} {} bytes: {}", disk.name,disk.bytes,
+                    if disk.eligible_for_review() { "candidate for review only".to_owned() }
+                    else {format!("protected ({:?})",disk.protection)});
+            }
+        }).map_err(|err|Box::new(err) as Box<dyn std::error::Error>)
     } else if args.is_empty() {
         run()
     } else {
-        Err("Usage: veyra-installer [--self-test] (no real disk operations available)".into())
+        Err("Usage: veyra-installer [--self-test | --inspect-disks] (no real disk operations available)".into())
     };
     match r {
         Ok(()) => std::process::ExitCode::SUCCESS,

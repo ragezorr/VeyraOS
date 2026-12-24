@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Installed-user session entry point. The installer creates the system account
+# and assigns seat privileges; this launcher neither creates users nor elevates.
+set -euo pipefail
+umask 077
+[[ $EUID != 0 && -t 0 && -d "${XDG_RUNTIME_DIR:?}" && -O "$XDG_RUNTIME_DIR" ]] || exit 1
+for _ in {1..100}; do [[ -S /run/seatd.sock ]] && break; sleep .1; done
+[[ -S /run/seatd.sock ]] || exit 1
+cd /opt/veyra/colloid-core
+sha256sum --check --quiet SHA256SUMS
+pack=$(mktemp -d "$XDG_RUNTIME_DIR/colloid.XXXXXX")
+cp -R -- . "$pack"
+find "$pack" -type d -exec chmod 700 {} +
+find "$pack" -type f -exec chmod 600 {} +
+echo VEYRA_INSTALLED_ARTWORK=colloid-core-verified
+cd "$HOME"
+exec env -u DISPLAY -u WAYLAND_DISPLAY -u WAYLAND_SOCKET \
+    LIBSEAT_BACKEND=seatd VEYRA_COLLOID_ICON_THEME="$pack" \
+    VEYRA_EXPERIMENTAL_DRM=1 VEYRA_NATIVE_TRACE=1 VEYRA_DESKTOP_TRACE=1 \
+    VEYRA_SYSTEM_CONTROLS=readonly /opt/veyra/bin/veyra-compositor --native-desktop

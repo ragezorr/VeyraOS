@@ -54,3 +54,23 @@ physical disk. Secure Boot and physical hardware acceptance remain open.
 
 See [native-session gate](native-session-stage-20261224.md) and
 [installer architecture](installer-archiso.md).
+
+## Separate disk preparation
+
+`veyra-installer --inspect-disks` now reads only sysfs, mountinfo and swap
+metadata, with no block-device data opens. It refuses mounted/swap ancestors,
+active holders/slaves, ambiguous stable identities, unsupported or read-only
+devices, small or unknown geometry. Current host inspection reported only
+its mounted system disk as protected. No candidate is permission to write;
+the final live worker must additionally verify the boot medium, other mount
+namespaces, a pinned device descriptor and the confirmed fingerprint before
+each destructive stage.
+
+The `install-preview` CI workflow builds a distinct Arch installed rootfs
+without live autologin, root password or QA account. It attests its archive
+and manifest. A separate disposable clone adds a synthetic locked QA account
+and constructs a sparse GPT regular-file disk with a 1 GiB independent FAT32
+ESP, ext4 root and actual UUID fstab, UEFI systemd-boot and generic initramfs.
+The image-building script proves partition copies and filesystem readback and
+never accepts real block devices. Production user creation, dedicated disk
+writer and integration with the wizard remain disabled until VM acceptance.

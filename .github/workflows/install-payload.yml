@@ -1,0 +1,71 @@
+name: VeyraOS Offline Install Payload (development)
+on:
+  push:
+    branches: [install-preview]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  payload:
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:base-devel
+      options: --privileged --tmpfs /tmp:rw,exec,nosuid,nodev,mode=1777,size=2g
+    timeout-minutes: 60
+    env:
+      RUST_VERSION: '1.100.1'
+    steps:
+      - name: Install official isolated build dependencies
+        run: |
+          pacman -Syu --noconfirm --needed git rustup libxkbcommon dbus openssl systemd mesa libglvnd seatd libinput libdrm python util-linux dosfstools e2fsprogs arch-install-scripts mtools qemu-img zstd
+          useradd --create-home --user-group builder
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Build native desktop
+        shell: bash
+        run: |
+          chown -R builder:builder "$GITHUB_WORKSPACE"
+          runuser -u builder -- env HOME=/home/builder CARGO_HOME=/home/builder/.cargo RUSTUP_HOME=/home/builder/.rustup CARGO_PROFILE_RELEASE_STRIP=symbols bash -c '
+            set -e
+            cd "$1"
+            rustup toolchain install "$2" --profile minimal
+            cargo +"$2" test --workspace --locked --features veyra-compositor/native-drm -- --test-threads=1
+            cargo +"$2" build --workspace --release --locked --features veyra-compositor/native-drm
+          ' _ "$GITHUB_WORKSPACE" "$RUST_VERSION"
+      - name: Free only CI debug build outputs
+        run: rm -rf -- "$GITHUB_WORKSPACE/target/debug"
+      - name: Build independent installed payload and disposable QA disk
+        shell: bash
+        env:
+          VEYRA_ISOLATED_ISO_BUILDER: '1'
+        run: bash scripts/build-install-payload.sh --bins target/release --out target/installed-ci
+      - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a
+        with:
+          subject-path: |
+            target/installed-ci/dist/veyra-installed-rootfs.tar.zst
+            target/installed-ci/dist/install-payload.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: veyraos-installed-payload-development
+          path: |
+            target/installed-ci/dist/veyra-installed-rootfs.tar.zst
+            target/installed-ci/dist/install-payload.json
+            target/installed-ci/dist/installed-package-versions.txt
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: veyraos-installed-qa-disk
+          path: |
+            target/installed-ci/dist/veyra-qa-installed.qcow2
+            target/installed-ci/dist/SHA256SUMS
+            target/installed-ci/dist/qa-disk.txt
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
