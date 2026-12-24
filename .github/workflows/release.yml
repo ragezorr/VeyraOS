@@ -10,7 +10,11 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-    container: archlinux:base-devel
+    container:
+      image: archlinux:base-devel
+      # Trash requires a supported real filesystem plus statx birthtime.
+      # Use the same tmpfs fixture type as the developer machine, not Docker overlayfs.
+      options: --tmpfs /tmp:rw,exec,nosuid,nodev,mode=1777,size=2g
     timeout-minutes: 45
     env:
       RUST_VERSION: '1.100.1'
@@ -19,6 +23,7 @@ jobs:
         run: |
           pacman -Syu --noconfirm --needed git rustup libxkbcommon dbus openssl systemd mesa libglvnd python util-linux dosfstools e2fsprogs
           useradd --create-home --user-group builder
+          test "$(stat -f -c %T /tmp)" = tmpfs
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
