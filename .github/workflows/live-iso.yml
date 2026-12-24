@@ -17,7 +17,7 @@ jobs:
     steps:
       - name: Install official Arch build tools in isolated container
         run: |
-          pacman -Syu --noconfirm --needed git rustup libxkbcommon dbus openssl systemd mesa libglvnd seatd libinput libdrm python util-linux dosfstools e2fsprogs archiso
+          pacman -Syu --noconfirm --needed git rustup libxkbcommon dbus openssl systemd mesa libglvnd seatd libinput libdrm python util-linux dosfstools e2fsprogs archiso arch-install-scripts zstd
           useradd --create-home --user-group builder
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -32,8 +32,11 @@ jobs:
             rustup toolchain install "$2" --profile minimal
             cargo +"$2" test --workspace --locked --features veyra-compositor/native-drm -- --test-threads=1
             python -m unittest discover -s tests -p test_colloid_core.py
+            python -m unittest discover -s tests -p test_offline_worker.py
             cargo +"$2" build --workspace --release --locked --features veyra-compositor/native-drm
           ' _ "$GITHUB_WORKSPACE" "$RUST_VERSION"
+      - name: Free only CI debug build outputs
+        run: rm -rf -- "$GITHUB_WORKSPACE/target/debug"
       - name: Build Archiso Live development image
         shell: bash
         env:
@@ -56,13 +59,13 @@ jobs:
   boot-live:
     needs: live-iso
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
       - name: Install isolated VM tooling
-        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf ffmpeg
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf ffmpeg fdisk
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: veyraos-live-development-iso
@@ -75,6 +78,15 @@ jobs:
           test -n "$iso"
           python tests/native_drm_vm_smoke.py --iso "$iso" --ovmf-code /usr/share/OVMF/OVMF_CODE_4M.fd --ovmf-vars /usr/share/OVMF/OVMF_VARS_4M.fd --out target/ci-live-acceptance --memory 3000 --require-glass --cursor-qa
           ffmpeg -hide_banner -loglevel error -i target/ci-live-acceptance/03-pointer.ppm target/ci-live-acceptance/live-uefi.png
+      - name: Install from actual hybrid ISO via USB into a blank virtual disk
+        shell: bash
+        run: |
+          iso=$(find target/ci-live-artifact -maxdepth 1 -type f -name '*.iso' -print -quit)
+          python tests/native_drm_vm_smoke.py --iso "$iso" --ovmf-code /usr/share/OVMF/OVMF_CODE_4M.fd --ovmf-vars /usr/share/OVMF/OVMF_VARS_4M.fd --out target/ci-real-install --memory 4096 --require-glass --cursor-qa --install-qa
+          qemu-img check target/ci-real-install/new-target.qcow2
+          python tests/installed_disk_vm_smoke.py --image target/ci-real-install/new-target.qcow2 --ovmf-code /usr/share/OVMF/OVMF_CODE_4M.fd --ovmf-vars /usr/share/OVMF/OVMF_VARS_4M.fd --out target/ci-real-install-boot --memory 3000
+          ffmpeg -hide_banner -loglevel error -i target/ci-real-install/08-installed.ppm target/ci-real-install/installed.png
+          ffmpeg -hide_banner -loglevel error -i target/ci-real-install-boot/02-installed-reboot.ppm target/ci-real-install-boot/reboot.png
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
@@ -85,5 +97,13 @@ jobs:
             target/ci-live-acceptance/serial.log
             target/ci-live-acceptance/qemu.log
             target/ci-live-acceptance/live-uefi.png
+            target/ci-real-install/acceptance.json
+            target/ci-real-install/serial.log
+            target/ci-real-install/qemu.log
+            target/ci-real-install/installed.png
+            target/ci-real-install-boot/acceptance.json
+            target/ci-real-install-boot/serial.log
+            target/ci-real-install-boot/qemu.log
+            target/ci-real-install-boot/reboot.png
           if-no-files-found: warn
           retention-days: 3

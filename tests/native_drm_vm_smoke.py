@@ -4,7 +4,7 @@
 No physical disks, GPU passthrough, network, or host input is used.
 The fixture is deliberately not an installable ISO.
 """
-import argparse, json, shutil, socket, subprocess, tempfile, time
+import argparse, hashlib, json, shutil, socket, subprocess, tempfile, time
 from pathlib import Path
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -20,6 +20,23 @@ def run(args):
         raise SystemExit("Missing guest kernel or initramfs")
     out.mkdir(parents=True,exist_ok=False)
     log=out/"serial.log"
+    if args.install_qa:
+        assert args.iso and args.cursor_qa
+        target=out/"new-target.qcow2"
+        witnessraw=out/"witness-source.raw"
+        witness=out/"protected-witness.qcow2"
+        subprocess.run(["qemu-img","create","-f","qcow2",str(target),"24G"],check=True)
+        with witnessraw.open("xb") as f:
+            f.truncate(24*1024**3)
+            f.seek(4*1024**2);f.write(b"VEYRA PROTECTED WITNESS"*512)
+        # A real existing GPT excludes an otherwise large writable disk.
+        subprocess.run(["sfdisk","--no-reread","--no-tell-kernel",str(witnessraw)],
+            input=b"label: gpt\nstart=2048,size=65536,type=linux\n",check=True)
+        subprocess.run(["qemu-img","convert","-f","raw","-O","qcow2",str(witnessraw),str(witness)],check=True)
+        witnessraw.unlink()
+        def sha(path):
+            with path.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+        witness_before=sha(witness)
     with tempfile.TemporaryDirectory(prefix="veyra-native-qmp-") as td, (out/"qemu.log").open("w") as qlog:
         path=Path(td)/"qmp.sock"
         command=[str(args.qemu)]
@@ -36,7 +53,18 @@ def run(args):
             shutil.copyfile(args.ovmf_vars,vars_file)
             command+=["-drive","if=pflash,format=raw,readonly=on,file="+str(args.ovmf_code),
                       "-drive","if=pflash,format=raw,file="+str(vars_file),
-                      "-cdrom",str(args.iso),"-boot","order=d"]
+                      ]
+            if args.install_qa:
+                # Actual hybrid ISO presented as USB storage, not a CD-ROM.
+                command+=["-device","qemu-xhci",
+                    "-drive","if=none,id=usbiso,format=raw,readonly=on,file="+str(args.iso),
+                    "-device","usb-storage,drive=usbiso,bootindex=1",
+                    "-drive","if=none,id=installtarget,format=qcow2,file="+str(target),
+                    "-device","virtio-blk-pci,drive=installtarget,serial=VEYRA_OFFLINE_TARGET,bootindex=2",
+                    "-drive","if=none,id=witness,format=qcow2,file="+str(witness),
+                    "-device","virtio-blk-pci,drive=witness,serial=VEYRA_PROTECTED_WITNESS"]
+            else:
+                command+=["-cdrom",str(args.iso),"-boot","order=d"]
         else:
             command+=["-kernel",str(args.kernel),"-initrd",str(args.initrd),
                       "-append","console=ttyS0 console=tty1 rdinit=/init loglevel=4"]
@@ -136,6 +164,21 @@ def run(args):
                            "Presented I-beam from real Wayland cursor-shape request",45)
                     capture("06-text")
                     assert "installer step=Installing" not in t
+                    if args.install_qa:
+                        # Same wizard and real selection as a user; no root
+                        # console, no test bypass, no preinstalled disk.
+                        enter_step("Review")
+                        capture("07-review")
+                        # Explicit target confirmation before install.
+                        for key in ["tab","spc","tab","tab"]:
+                            key_and_flip(key)
+                        enter_step("Installing")
+                        t=wait(lambda t:"VEYRA_OFFLINE_INSTALL=complete" in t or
+                               "VEYRA_OFFLINE_INSTALL_ERROR=" in t,"Real offline installation",900)
+                        if "VEYRA_OFFLINE_INSTALL_ERROR=" in t:
+                            raise RuntimeError(t[-7000:])
+                        t=wait(lambda t:flip_after(t,"installer step=Done"),"Verified wizard success",90)
+                        capture("08-installed")
                     (out/"cursor-acceptance.json").write_text(json.dumps({"arrow":True,"diagonal_resize":True,
                        "wayland_named_text":True,"raw_disks":False},indent=2))
                 flips=[line for line in t.splitlines() if "native DRM frame presented" in line]
@@ -143,12 +186,18 @@ def run(args):
                 if args.require_glass:
                     assert "dock glass gpu active" in t and "Dock glass unavailable during composition" not in t
                 record={"resolution":dim,"flip_count":len(flips),"keyboard_welcome":True,
-                        "relative_mouse_changed_pixels":True,"no_disks":True,"no_network":True,
+                        "relative_mouse_changed_pixels":True,"no_disks":not args.install_qa,"no_network":True,
                         "uefi_iso_boot":bool(args.iso),"dock_glass_active":"dock glass gpu active" in t}
                 (out/"acceptance.json").write_text(json.dumps(record,indent=2))
                 print(json.dumps(record))
                 # Quit only our exact child, never a different VM.
                 qmp("quit")
+                if args.install_qa:
+                    proc.wait(timeout=30)
+                    assert sha(witness)==witness_before
+                    record.update({"offline_gui_install":True,"usb_boot":True,"witness_unchanged":True,
+                                   "witness_sha256":witness_before,"physical_disks":False})
+                    (out/"acceptance.json").write_text(json.dumps(record,indent=2))
         finally:
             if proc.poll() is None:
                 proc.terminate()
@@ -164,6 +213,7 @@ if __name__=="__main__":
     p.add_argument("--ovmf-vars",type=Path)
     p.add_argument("--require-glass",action="store_true")
     p.add_argument("--cursor-qa",action="store_true")
+    p.add_argument("--install-qa",action="store_true")
     p.add_argument("--out",type=Path,required=True)
     p.add_argument("--qemu",type=Path,default=Path("/usr/bin/qemu-system-x86_64"))
     p.add_argument("--firmware",type=Path)

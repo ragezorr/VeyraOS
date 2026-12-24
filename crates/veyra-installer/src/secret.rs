@@ -23,6 +23,7 @@ impl Secret {
     fn text(&self) -> &str {
         std::str::from_utf8(&self.bytes[..self.len]).expect("validated UTF-8")
     }
+    pub fn bytes(&self) -> &[u8] { &self.bytes[..self.len] }
     pub fn count(&self) -> usize {
         self.text().chars().count()
     }

@@ -41,6 +41,7 @@ pub struct Target {
 }
 pub struct Scene<'a> {
     pub choices: &'a Choices,
+    pub physical: Option<&'a crate::offline::Candidate>,
     pub step: Step,
     pub phase: Option<Phase>,
     pub error: Option<&'a str>,
@@ -62,6 +63,7 @@ impl Scene<'_> {
     fn t<'a>(&self, r: &'a str, u: &'a str, e: &'a str) -> &'a str {
         self.choices.language.tr(r, u, e)
     }
+    fn real(&self) -> bool { self.choices.disk == Some(Disk::Physical) }
     fn cx(&self) -> f32 {
         self.size.0 as f32 / 2.
     }
@@ -152,7 +154,7 @@ pub fn targets(s: &Scene<'_>) -> Vec<Target> {
         Step::Disk => {
             let (dx, dw) = s.disk_column();
             let tw = (dw - 24.) / 3.;
-            for (i, k) in Disk::ALL.into_iter().enumerate() {
+            for (i, k) in (if s.physical.is_some() { [Disk::Physical, Disk::LiveMedia, Disk::Mounted] } else { Disk::ALL }).into_iter().enumerate() {
                 add(
                     Action::Disk(k),
                     Box2::at(dx + i as f32 * (tw + 12.), 200. + top, tw, 164.),
@@ -514,6 +516,10 @@ fn label(s: &Scene<'_>) -> (&'static str, &'static str) {
                 "Choose the region for date and time.",
             ),
         ),
+        Step::Disk if s.physical.is_some() => (
+            s.t("Диск установки","Диск встановлення","Installation disk"),
+            s.t("Выберите пустой отдельный диск.","Оберіть порожній окремий диск.","Choose the blank separate disk."),
+        ),
         Step::Disk => (
             s.t("Выберите диск", "Виберіть диск", "Select a disk"),
             s.t(
@@ -534,6 +540,10 @@ fn label(s: &Scene<'_>) -> (&'static str, &'static str) {
                 "Choose your username, computer name and password.",
             ),
         ),
+        Step::Review if s.real() => (
+            s.t("Готово к установке","Готово до встановлення","Ready to install"),
+            s.t("Проверьте выбранный диск. Будут созданы разделы.","Перевірте диск. Будуть створені розділи.","Review the target disk. Partitions will be created."),
+        ),
         Step::Review => (
             s.t(
                 "Всё готово к проверке",
@@ -546,6 +556,10 @@ fn label(s: &Scene<'_>) -> (&'static str, &'static str) {
                 "Review your settings before creating the test image.",
             ),
         ),
+        Step::Installing if s.real() => (
+            s.t("Установка VeyraOS","Встановлення VeyraOS","Installing VeyraOS"),
+            s.t("Не выключайте компьютер и не извлекайте USB.","Не вимикайте комп’ютер та не виймайте USB.","Do not power off or remove the USB."),
+        ),
         Step::Installing => (
             s.t(
                 "Подготовка образа",
@@ -557,6 +571,10 @@ fn label(s: &Scene<'_>) -> (&'static str, &'static str) {
                 "Операції виконуються лише в тимчасовому файлі.",
                 "Operations are confined to a temporary file.",
             ),
+        ),
+        Step::Done if s.real() => (
+            s.t("VeyraOS установлена","VeyraOS встановлено","VeyraOS installed"),
+            s.t("Выключите ПК, извлеките USB и загрузитесь с диска.","Вимкніть ПК, витягніть USB і завантажтеся з диска.","Power off, remove USB and boot from the installed disk."),
         ),
         Step::Done => (
             s.t(
@@ -752,11 +770,11 @@ pub fn render(s: &Scene<'_>, fonts: &Fonts) -> Option<Pixmap> {
         Step::Disk => {
             centered(
                 &mut d,
-                s.t(
+                if s.physical.is_some() { "GPT / UEFI · EFI 1 GiB · ext4" } else { s.t(
                     "GPT / UEFI · EFI 512 МиБ · ext4",
                     "GPT / UEFI · EFI 512 МіБ · ext4",
                     "GPT / UEFI · EFI 512 MiB · ext4",
-                ),
+                ) },
                 cx,
                 394. + top,
                 570.,
@@ -766,11 +784,11 @@ pub fn render(s: &Scene<'_>, fonts: &Fonts) -> Option<Pixmap> {
             );
             centered(
                 &mut d,
-                s.t(
+                if s.physical.is_some() { s.t("Только пустой отдельный диск. Существующие разделы защищены.","Тільки порожній окремий диск. Існуючі розділи захищено.","Only a blank separate disk. Existing partitions are protected.") } else { s.t(
                     "Доступен только временный файл. Реальные диски защищены.",
                     "Доступний лише тимчасовий файл. Реальні диски захищено.",
                     "Only a temporary file is available. Real disks are protected.",
-                ),
+                ) },
                 cx,
                 418. + top,
                 570.,
@@ -834,11 +852,11 @@ pub fn render(s: &Scene<'_>, fonts: &Fonts) -> Option<Pixmap> {
             );
             centered(
                 &mut d,
-                s.t(
+                if s.real() { s.t("Без пароля: локальный вход без sudo.","Без пароля: локальний вхід без sudo.","No password: local session without sudo.") } else { s.t(
                     "В тестовом режиме пароль не сохраняется.",
                     "У тестовому режимі пароль не зберігається.",
                     "In rehearsal mode the password is not saved.",
-                ),
+                ) },
                 cx,
                 423. + top,
                 cw,
@@ -853,8 +871,8 @@ pub fn render(s: &Scene<'_>, fonts: &Fonts) -> Option<Pixmap> {
                     s.t("Система", "Система", "System"),
                     "Veyra OS / Arch Linux".into(),
                 ),
-                (s.t("Диск", "Диск", "Disk"), "Virtual 24 GiB · GPT".into()),
-                ("EFI / root", "512 MiB FAT32 / ext4".into()),
+                (s.t("Диск", "Диск", "Disk"), if s.real(){s.physical.map(|d|d.label()).unwrap_or_default()}else{"Virtual 24 GiB · GPT".into()}),
+                ("EFI / root", if s.real(){"1 GiB FAT32 / ext4".into()}else{"512 MiB FAT32 / ext4".into()}),
                 (
                     s.t("Язык", "Мова", "Locale"),
                     s.choices.language.locale().into(),
@@ -878,7 +896,7 @@ pub fn render(s: &Scene<'_>, fonts: &Fonts) -> Option<Pixmap> {
                 (
                     s.t("Пароль", "Пароль", "Password"),
                     if s.choices.password_requested {
-                        s.t("Указан (демо)", "Вказано (демо)", "Provided (demo)")
+                        (if s.real(){s.t("Указан · sudo","Вказано · sudo","Provided · sudo")}else{s.t("Указан (демо)", "Вказано (демо)", "Provided (demo)")})
                             .into()
                     } else {
                         s.t("Без пароля", "Без пароля", "No password").into()
@@ -913,11 +931,11 @@ pub fn render(s: &Scene<'_>, fonts: &Fonts) -> Option<Pixmap> {
                     "Файлові системи FAT32 / ext4",
                     "FAT32 / ext4 filesystems",
                 ),
-                s.t(
+                if s.real(){s.t("Копирование системы и загрузчик","Копіювання системи та завантажувач","System files and bootloader")}else{s.t(
                     "Тестовые данные и сборка образа",
                     "Тестові дані та збирання образу",
                     "Test data and image assembly",
-                ),
+                )},
                 s.t(
                     "Независимая проверка",
                     "Незалежна перевірка",
@@ -954,7 +972,7 @@ pub fn render(s: &Scene<'_>, fonts: &Fonts) -> Option<Pixmap> {
                     if complete || current { ink } else { sub },
                 );
             }
-            centered(&mut d,s.t("Это ещё не загрузочная ОС: системные файлы и загрузчик будут добавлены в ISO.","Це ще не завантажувальна ОС: системні файли й завантажувач буде додано до ISO.","Not a bootable OS yet: the system payload and boot loader will be added with the ISO."),cx,409.+top,cw,12.,false,sub);
+            centered(&mut d,if s.real(){s.t("Автономная установка без сети.","Автономне встановлення без мережі.","Offline installation without network.")}else{s.t("Это ещё не загрузочная ОС: системные файлы и загрузчик будут добавлены в ISO.","Це ще не завантажувальна ОС: системні файли й завантажувач буде додано до ISO.","Not a bootable OS yet: the system payload and boot loader will be added with the ISO.")},cx,409.+top,cw,12.,false,sub);
         }
         Step::Failed => wrap(
             &mut d,
@@ -1054,6 +1072,7 @@ pub fn render(s: &Scene<'_>, fonts: &Fonts) -> Option<Pixmap> {
                     Action::Next if s.step == Step::KeyboardExtra => {
                         s.t("Добавить", "Додати", "Add")
                     }
+                    Action::Next if s.step == Step::Review && s.real() => s.t("Установить","Встановити","Install"),
                     Action::Next if s.step == Step::Review => {
                         s.t("Проверить образ", "Перевірити образ", "Rehearse")
                     }
@@ -1129,11 +1148,11 @@ pub fn render(s: &Scene<'_>, fonts: &Fonts) -> Option<Pixmap> {
                 }
                 wrap(
                     &mut d,
-                    s.t(
+                    if s.real() { s.t("Подтверждаю разметку выбранного диска. Данные на нём будут уничтожены.","Підтверджую розмітку вибраного диска. Дані на ньому буде знищено.","I confirm partitioning the selected disk. Its data will be erased.") } else { s.t(
                         "Подтверждаю создание только тестового образа.",
                         "Підтверджую створення лише тестового образу.",
                         "I confirm creating the test image only.",
-                    ),
+                    ) },
                     r.x + 30.,
                     r.y + 22.,
                     r.w - 30.,
@@ -1179,7 +1198,10 @@ pub fn render(s: &Scene<'_>, fonts: &Fonts) -> Option<Pixmap> {
                     1.5,
                     if item.enabled { rgb(0x35c76d) } else { sub },
                 );
+                let physical_name = s.physical.map(|disk| disk.name.as_str()).unwrap_or("Unavailable");
+                let physical_label = s.physical.map(|disk| format!("{:.1} GiB · GPT", disk.bytes as f64/veyra_installer::GIB as f64)).unwrap_or_default();
                 let (name, desc, status) = match k {
+                    Disk::Physical => (physical_name, physical_label.as_str(), s.t("Пустой диск","Порожній диск","Blank disk")),
                     Disk::Test => (
                         "Veyra Virtual Disk",
                         s.t(
@@ -1351,6 +1373,7 @@ mod tests {
             for step in steps {
                 let s = Scene {
                     choices: &c,
+                    physical: None,
                     step,
                     phase: None,
                     error: None,

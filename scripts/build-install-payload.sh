@@ -7,7 +7,7 @@ repo=$(pwd -P)
 [[ ${VEYRA_ISOLATED_ISO_BUILDER:-} == 1 && $EUID == 0 && -e /.dockerenv ]] || {
  echo 'Refusing host build; run isolated installation-payload CI.' >&2; exit 1;
 }
-[[ $# == 4 && $1 == --bins && $3 == --out ]] || exit 2
+[[ ( $# == 4 || ( $# == 5 && $5 == --payload-only ) ) && $1 == --bins && $3 == --out ]] || exit 2
 bins=$(realpath -e -- "$2")
 out=$(realpath -m -- "$4")
 [[ "$bins" == "$repo"/target/* && "$out" == "$repo"/target/* && ! -e "$out" ]] || exit 1
@@ -25,7 +25,7 @@ Server = https://geo.mirror.pkgbuild.com/$repo/os/$arch
 Server = https://geo.mirror.pkgbuild.com/$repo/os/$arch
 CONF
 # NO live profile or archiso initramfs hooks. No live users/autologin.
-grep -vx 'mkinitcpio-archiso' iso/live/packages.x86_64 >"$out/installed-packages.txt"
+grep -vEx 'mkinitcpio-archiso|arch-install-scripts' iso/live/packages.x86_64 >"$out/installed-packages.txt"
 mapfile -t packages <"$out/installed-packages.txt"
 cat >"$root/etc/mkinitcpio.conf.d/veyra-installed.conf" <<'CONF'
 HOOKS=(base udev microcode modconf block filesystems keyboard fsck)
@@ -67,9 +67,22 @@ install -Dm0644 crates/veyra-ui/assets/monitor-colloid/LICENSE "$root/opt/veyra/
 install -Dm0644 crates/veyra-ui/assets/monitor-colloid/utilities-system-monitor.svg "$root/opt/veyra/licenses/Monitor-Colloid-source.svg"
 git -c safe.directory="$repo" rev-parse HEAD >"$root/opt/veyra/COMMIT"
 # Generic rootfs manifest has no live or QA account, no password, no NVRAM.
+rm -rf -- "$root/etc/pacman.d/gnupg"
 [[ -z "$(awk -F: '$3>=1000 && $3<60000 {print $1}' "$root/etc/passwd")" ]]
 [[ ! -e "$root/etc/systemd/system/veyra-live.service" ]]
 [[ -f "$root/boot/vmlinuz-linux" && -f "$root/boot/initramfs-linux.img" ]]
+# Fail build on missing packages, dependencies or dynamic executable libraries.
+arch-chroot "$root" pacman -Dk
+arch-chroot "$root" pacman -Qk >"$out/package-files-check.log"
+for pkg in "${packages[@]}"; do arch-chroot "$root" pacman -Q "$pkg" >/dev/null; done
+for name in veyra-compositor veyra-installer veyra-files veyra-settings veyra-monitor veyra-notes; do
+ arch-chroot "$root" ldd "/opt/veyra/bin/$name" >"$out/$name.ldd"
+ if grep -q 'not found' "$out/$name.ldd"; then cat "$out/$name.ldd"; exit 1; fi
+done
+# Package DB, initramfs and EFI bootloader must exist before live ISO is built.
+test -f "$root/usr/lib/systemd/boot/efi/systemd-bootx64.efi"
+test -d "$root/usr/share/pacman/keyrings"
+for exe in chpasswd useradd sudo nmcli pacman-key bootctl mkinitcpio; do test -x "$root/usr/bin/$exe"; done
 # Ensure no chroot mounts remain before packaging.
 if findmnt -rn -o TARGET | grep -F "$root/" > /dev/null; then echo 'Unexpected rootfs mount'; exit 1; fi
 tar --numeric-owner --acls --xattrs --one-file-system -C "$root" -cf - . | zstd -T2 -8 -o "$out/dist/veyra-installed-rootfs.tar.zst"
@@ -83,6 +96,10 @@ h=hashlib.file_digest(a.open('rb'),'sha256').hexdigest()
  'commit':sys.argv[2],'repo':'ragezorr/VeyraOS','file':a.name,'bytes':a.stat().st_size,'sha256':h,
  'minimum_disk_bytes':16*1024**3,'live_account':False,'configured_user':False},indent=2)+'\n')
 PY
+if [[ ${5:-} == --payload-only ]]; then
+ (cd "$out/dist"; sha256sum veyra-installed-rootfs.tar.zst install-payload.json installed-package-versions.txt >SHA256SUMS)
+ exit 0
+fi
 # Disposable QA-only root. The verified generic archive above has no QA changes.
 qa="$out/qa-root"
 mv -- "$root" "$qa"

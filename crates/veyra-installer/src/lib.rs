@@ -104,13 +104,14 @@ impl Zone {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Disk {
     Test,
+    Physical,
     LiveMedia,
     Mounted,
 }
 impl Disk {
     pub const ALL: [Self; 3] = [Self::Test, Self::LiveMedia, Self::Mounted];
     pub fn enabled(self) -> bool {
-        matches!(self, Self::Test)
+        matches!(self, Self::Test | Self::Physical)
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -333,11 +334,13 @@ impl Step {
                 Self::KeyboardOffer
             }
             Self::Region => Self::Disk,
-            Self::Disk if c.disk == Some(Disk::Test) => Self::Account,
+            Self::Disk if matches!(c.disk, Some(Disk::Test | Disk::Physical)) => Self::Account,
             Self::Account if valid_username(&c.username) && valid_hostname(&c.hostname) => {
                 Self::Review
             }
-            Self::Review if Plan::from_choices(c).is_ok() => Self::Installing,
+            Self::Review if Plan::from_choices(c).is_ok() ||
+            (c.disk == Some(Disk::Physical) && c.confirmed && c.valid_keyboards()
+            && valid_username(&c.username) && valid_hostname(&c.hostname)) => Self::Installing,
             _ => return None,
         })
     }

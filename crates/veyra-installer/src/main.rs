@@ -1,3 +1,4 @@
+mod offline;
 mod motion;
 mod secret;
 mod view;
@@ -29,7 +30,7 @@ use std::{
     time::{Duration, Instant},
 };
 use veyra_installer::{
-    Choices, Disk, Plan, Step,
+    Choices, Disk, Step,
     image::{self, Phase, Receipt},
 };
 use veyra_ui::{
@@ -63,6 +64,7 @@ struct App {
     cursor_serial: Option<u32>,
     last_cursor_shape: Option<CursorShape>,
     choices: Choices,
+    physical: Option<offline::Candidate>,
     password: secret::Secret,
     pending_keyboard: Option<veyra_installer::Keyboard>,
     intro: Option<(Instant, u32)>,
@@ -167,6 +169,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         cursor_serial: None,
         last_cursor_shape: None,
         choices: Choices::default(),
+        physical: offline::Candidate::discover(),
         password: secret::Secret::default(),
         pending_keyboard: None,
         intro: None,
@@ -276,6 +279,7 @@ impl App {
     fn scene(&self) -> Scene<'_> {
         Scene {
             choices: &self.choices,
+            physical: self.physical.as_ref(),
             step: self.step,
             phase: self.phase,
             error: self.error.as_deref(),
@@ -392,13 +396,17 @@ impl App {
         if self.step != step {
             let before = self.step;
             self.intro = None;
-            if before == Step::Account {
+            if before == Step::Account && (step != Step::Review || self.choices.disk != Some(Disk::Physical)) {
                 self.password.clear();
             }
             if step == Step::Account {
                 self.account_confirmed = false;
                 self.choices.password_requested = false;
                 self.password.clear();
+            }
+            if step == Step::Disk {
+                self.physical = offline::Candidate::discover();
+                self.choices.disk = None;
             }
             if step == Step::KeyboardExtra {
                 self.pending_keyboard = None;
@@ -518,7 +526,7 @@ impl App {
             Action::TryLive => self.transition(Step::Live),
             Action::Zone(z) => self.choices.zone = z,
             Action::Disk(d) => {
-                if d.enabled() {
+                if d.enabled() && (d != Disk::Physical || self.physical.is_some()) {
                     self.choices.disk = Some(d);
                     self.choices.confirmed = false;
                 }
@@ -535,11 +543,16 @@ impl App {
     fn start(&mut self) {
         if self.worker.is_some()
             || !self.account_confirmed
-            || Plan::from_choices(&self.choices).is_err()
+            || self.step.next(&self.choices) != Some(Step::Installing)
         {
             return;
         }
         let c = self.choices.clone();
+        let physical = if c.disk == Some(Disk::Physical) {
+            let Some(disk) = self.physical.clone() else { return; };
+            Some(disk)
+        } else { None };
+        let password = std::mem::take(&mut self.password);
         if self.trace {
             eprintln!(
                 "installer validated keyboards={} password_requested={}",
@@ -551,10 +564,12 @@ impl App {
         match std::thread::Builder::new()
             .name("veyra-rehearsal".into())
             .spawn(move || {
-                let result = image::rehearse(&c, |p| {
-                    let _ = tx.send(Event::Phase(p));
-                })
-                .map_err(|e| e.to_string());
+                let result = if let Some(disk) = physical {
+                    disk.install(&c,password.bytes(),|p|{let _=tx.send(Event::Phase(p));})
+                } else {
+                    image::rehearse(&c, |p| {let _=tx.send(Event::Phase(p));})
+                }.map_err(|e|e.to_string());
+                drop(password);
                 let _ = tx.send(Event::Result(result));
             }) {
             Ok(_) => {

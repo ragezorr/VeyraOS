@@ -1,0 +1,20 @@
+[Unit]
+Description=Veyra offline installation worker
+After=systemd-udev-settle.service
+Wants=systemd-udev-settle.service
+Before=veyra-live.service
+[Service]
+Type=simple
+ExecStart=/usr/bin/python /opt/veyra/veyra-install-worker.py
+RuntimeDirectory=veyra-install
+RuntimeDirectoryMode=0755
+PrivateMounts=yes
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+NoNewPrivileges=true
+UMask=0077
+Restart=no
+[Install]
+WantedBy=multi-user.target
