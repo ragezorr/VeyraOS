@@ -55,6 +55,10 @@ When = PostTransaction
 Exec = /usr/bin/locale-gen
 HOOK
 ln -s /dev/null "$root/etc/systemd/system-generators/systemd-gpt-auto-generator"
+# A Live image has no interactive host/console firstboot; locale/timezone
+# are chosen in the Veyra wizard. A new machine-id remains per boot.
+ln -s /dev/null "$root/etc/systemd/system/systemd-firstboot.service"
+ln -s /usr/share/zoneinfo/Etc/UTC "$root/etc/localtime"
 ln -s /dev/null "$root/etc/systemd/system/getty@tty1.service"
 install -m 0644 iso/live/veyra-seatd.service iso/live/veyra-live.service "$root/etc/systemd/system/"
 for name in veyra-seatd veyra-live; do

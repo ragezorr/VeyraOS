@@ -35,8 +35,12 @@ pacstrap -C "$out/pacman.conf" -c -G -M "$root" "${packages[@]}"
 # Root remains locked. Production accounts are created only by a future
 # reviewed installer worker with explicit user-selected credentials.
 arch-chroot "$root" passwd -l root
-mkdir -p "$root/etc/veyra" "$root/etc/systemd/system-generators" "$root/opt/veyra/bin" "$root/etc/pacman.d"
+mkdir -p "$root/etc/veyra" "$root/etc/systemd/system" "$root/etc/systemd/system-generators" "$root/opt/veyra/bin" "$root/etc/pacman.d"
 ln -sf /dev/null "$root/etc/systemd/system-generators/systemd-gpt-auto-generator"
+# The real installer sets these explicitly; no root-password prompts
+# or console initial setup may occur before the graphical session.
+ln -sf /dev/null "$root/etc/systemd/system/systemd-firstboot.service"
+ln -sf /usr/share/zoneinfo/Etc/UTC "$root/etc/localtime"
 printf 'Server = https://geo.mirror.pkgbuild.com/$repo/os/$arch\n' >"$root/etc/pacman.d/mirrorlist"
 printf 'en_US.UTF-8 UTF-8\nru_RU.UTF-8 UTF-8\nuk_UA.UTF-8 UTF-8\n' >"$root/etc/locale.gen"
 printf 'LANG=en_US.UTF-8\n' >"$root/etc/locale.conf"

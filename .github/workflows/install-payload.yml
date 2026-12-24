@@ -69,3 +69,36 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 3
+
+  boot-installed:
+    needs: payload
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Install isolated VM tooling
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf ffmpeg
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: veyraos-installed-qa-disk
+          path: target/ci-installed-artifact
+      - name: Two independent UEFI boots and protected witness disk
+        shell: bash
+        run: |
+          (cd target/ci-installed-artifact; grep 'veyra-qa-installed.qcow2$' SHA256SUMS | sha256sum --check -)
+          qemu-img check target/ci-installed-artifact/veyra-qa-installed.qcow2
+          python tests/installed_disk_vm_smoke.py --image target/ci-installed-artifact/veyra-qa-installed.qcow2 --ovmf-code /usr/share/OVMF/OVMF_CODE_4M.fd --ovmf-vars /usr/share/OVMF/OVMF_VARS_4M.fd --out target/ci-installed-acceptance --memory 3000
+          ffmpeg -hide_banner -loglevel error -i target/ci-installed-acceptance/02-installed-reboot.ppm target/ci-installed-acceptance/installed-reboot.png
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: veyra-installed-uefi-proof
+          path: |
+            target/ci-installed-acceptance/acceptance.json
+            target/ci-installed-acceptance/serial.log
+            target/ci-installed-acceptance/qemu.log
+            target/ci-installed-acceptance/installed-reboot.png
+          if-no-files-found: warn
+          retention-days: 3
