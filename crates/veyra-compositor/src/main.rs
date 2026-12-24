@@ -6,6 +6,7 @@ mod bluetooth_devices;
 mod clock_status;
 mod desktop_policy;
 mod desktop_render;
+mod display_backend;
 mod dock_damage;
 mod dock_glass;
 mod dock_launch;
@@ -17,6 +18,8 @@ mod dock_trash;
 mod external_dock;
 mod kms_preflight;
 mod nested;
+#[cfg(feature = "native-drm")]
+mod native_output;
 mod network_bus;
 mod network_fixture;
 mod notification_history;
@@ -49,6 +52,31 @@ mod window_resize;
 
 fn main() -> std::process::ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.first().is_some_and(|a| a == "--native-desktop") {
+        #[cfg(feature = "native-drm")]
+        {
+            let installer = args.len() == 2 && args[1] == "--open-installer";
+            if args.len() != 1 && !installer {
+                eprintln!("Usage: --native-desktop [--open-installer]");
+                return std::process::ExitCode::from(2);
+            }
+            if let Err(err) = native_output::check_session() {
+                eprintln!("Veyra native DRM: {err}");
+                return std::process::ExitCode::FAILURE;
+            }
+            veyra_ui::colloid_icons::preload();
+            return match nested::run_with_output::<native_output::NativeOutput>(true, false, false, installer) {
+                Ok(Some(session_end::Action::Restart)) => std::process::ExitCode::from(session_end::RESTART_EXIT_CODE),
+                Ok(_) => std::process::ExitCode::SUCCESS,
+                Err(err) => { eprintln!("Veyra native DRM: {err}"); std::process::ExitCode::FAILURE }
+            };
+        }
+        #[cfg(not(feature = "native-drm"))]
+        {
+            eprintln!("Native DRM is not enabled in this preview build");
+            return std::process::ExitCode::from(2);
+        }
+    }
     if args.len() == 1 && args[0] == "--setup-auth" {
         return match session_auth::setup() {
             Ok(())=>std::process::ExitCode::SUCCESS,
@@ -74,7 +102,7 @@ fn main() -> std::process::ExitCode {
   --open-settings   Open Settings immediately in the nested desktop
   --open-installer  Open the bundled installer in a live demo session
   VEYRA_SYSTEM_CONTROLS=live  Opt in to host Control Center writes on user input
-  --kms-preflight   Report DRM cards and advertised modes without opening DRM devices\n  --setup-auth      Create a separate Veyra session password in a local terminal (never host login)"
+  --native-desktop  Experimental bare-metal mode (native-drm build; dedicated console only)\n  --kms-preflight   Report DRM cards and advertised modes without opening DRM devices\n  --setup-auth      Create a separate Veyra session password in a local terminal (never host login)"
         );
         return std::process::ExitCode::SUCCESS;
     }

@@ -21,7 +21,7 @@ jobs:
     steps:
       - name: Install Arch build dependencies
         run: |
-          pacman -Syu --noconfirm --needed git rustup libxkbcommon dbus openssl systemd mesa libglvnd python util-linux dosfstools e2fsprogs
+          pacman -Syu --noconfirm --needed git rustup libxkbcommon dbus openssl systemd mesa libglvnd seatd libinput libdrm python util-linux dosfstools e2fsprogs
           useradd --create-home --user-group builder
           test "$(stat -f -c %T /tmp)" = tmpfs
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -35,7 +35,7 @@ jobs:
             set -e
             cd "$1"
             rustup toolchain install "$2" --profile minimal
-            cargo +"$2" test --workspace --locked -- --test-threads=1
+            cargo +"$2" test --workspace --locked --features veyra-compositor/native-drm -- --test-threads=1
             python -m unittest discover -s tests -p test_release_update.py
           ' _ "$GITHUB_WORKSPACE" "$RUST_VERSION"
       - name: Build versioned preview release

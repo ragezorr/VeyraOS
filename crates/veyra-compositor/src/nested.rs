@@ -2,6 +2,7 @@ use crate::{
     app_switcher::SwitcherRender,
     clock_status::Clock,
     desktop_render::{DesktopRender, PopupData},
+    display_backend::{DisplayBackend, WindowOutput},
     dock_damage::{
         ElementStamp, Journal as DockDamageJournal, Plan as DamagePlan, Windows as DamageWindows,
     },
@@ -22,13 +23,12 @@ use smithay::{
             gles::{GlesError, GlesFrame, GlesRenderer},
             utils::draw_render_elements,
         },
-        winit::{self, WinitEvent},
     },
     reexports::{
         calloop::{EventLoop, Interest, Mode, PostAction, generic::Generic},
         wayland_server::{Display, ListeningSocket},
     },
-    utils::{Rectangle, Transform},
+    utils::Rectangle,
     wayland::compositor::{SurfaceAttributes, TraversalAction, with_surface_tree_downward},
 };
 use std::{
@@ -114,36 +114,6 @@ fn send_presented_tree_callbacks(
     );
 }
 
-/// Smithay 0.7's GlesRenderer::bind(EGLSurface) only builds a target
-/// wrapper. Renderer::render is what makes *this* window the current draw
-/// surface, after wallpaper/texture preparation may have bound another target.
-/// Read exactly the current frame's age, never the previous EGL binding.
-fn bound_back_buffer_age(
-    frame: &GlesFrame<'_, '_>,
-    expected: smithay::backend::egl::ffi::egl::types::EGLSurface,
-) -> Option<usize> {
-    use smithay::backend::egl::ffi::egl;
-    if !frame.egl_context().display().supports_damage() {
-        return None;
-    }
-    // SAFETY: the frame owns a live, current EGL context on this thread.
-    // Compare the opaque handles first; no swap or rebind is possible here.
-    // QuerySurface writes one EGLint; no resource ownership is transferred.
-    unsafe {
-        let display = egl::GetCurrentDisplay();
-        let surface = egl::GetCurrentSurface(egl::DRAW as i32);
-        if display == egl::NO_DISPLAY || surface == egl::NO_SURFACE || surface != expected {
-            return None;
-        }
-        let mut age = 0;
-        if egl::QuerySurface(display, surface, egl::BUFFER_AGE_EXT as i32, &mut age) == egl::FALSE {
-            let _ = egl::GetError();
-            return None;
-        }
-        usize::try_from(age).ok()
-    }
-}
-
 // Debug-only visual fixture; steady text and no host power/network reads.
 fn visual_capture_size() -> Result<Option<(u32, u32)>, Box<dyn Error>> {
     if !cfg!(debug_assertions) || std::env::var("VEYRA_TEST_XVFB").as_deref() != Ok("1") {
@@ -194,6 +164,10 @@ fn notification_prefs_watch(dir: &Path) -> io::Result<std::fs::File> {
 }
 
 pub fn run(desktop_enabled: bool, open_files: bool, open_settings: bool, open_installer:bool) -> Result<Option<crate::session_end::Action>, Box<dyn Error>> {
+    run_with_output::<WindowOutput>(desktop_enabled, open_files, open_settings, open_installer)
+}
+
+pub(crate) fn run_with_output<B: DisplayBackend>(desktop_enabled: bool, open_files: bool, open_settings: bool, open_installer:bool) -> Result<Option<crate::session_end::Action>, Box<dyn Error>> {
     let capture = visual_capture_size()?;
     // Debug visual fixture only: a wide Xvfb screen can clamp pointer travel.
     let fixture_open = if capture.is_some() {
@@ -260,17 +234,6 @@ pub fn run(desktop_enabled: bool, open_files: bool, open_settings: bool, open_in
             state.enable_notification_demo();
         }
     }
-    let (mut backend, winit) = winit::init_from_attributes::<GlesRenderer>(
-        ::winit::window::Window::default_attributes()
-            .with_title("Veyra — тестовый сеанс")
-            .with_inner_size(::winit::dpi::LogicalSize::new(
-                f64::from(width),
-                f64::from(height),
-            ))
-            .with_visible(true),
-    )?;
-    state.resize(backend.window_size(), backend.scale_factor());
-
     let mut ev = EventLoop::<State>::try_new()?;
     let handle = ev.handle();
     handle.insert_source(stop, |_, _, state| state.running = false)?;
@@ -293,22 +256,10 @@ pub fn run(desktop_enabled: bool, open_files: bool, open_settings: bool, open_in
     // An external request to repair the host target is not a change to
     // client geometry. Even a coincident drag cannot promote it to partial.
     let host_damage_epoch = Rc::new(std::cell::Cell::new(0u64));
-    let host_damage_events = host_damage_epoch.clone();
-    handle.insert_source(winit, move |event, _, state| {
-        if matches!(
-            event,
-            WinitEvent::Resized { .. } | WinitEvent::Redraw | WinitEvent::Focus(_)
-        ) {
-            host_damage_events.set(host_damage_events.get().wrapping_add(1));
-        }
-        match event {
-            WinitEvent::Resized { size, scale_factor } => state.resize(size, scale_factor),
-            WinitEvent::Input(event) => state.input(event),
-            WinitEvent::Redraw => state.dirty = true,
-            WinitEvent::Focus(active) => state.host_focus(active),
-            WinitEvent::CloseRequested => state.running = false,
-        }
-    })?;
+    let mut backend = B::open((width, height), &handle, host_damage_epoch.clone())?;
+    state.resize_with_refresh(backend.size(), backend.scale(), backend.refresh_mhz());
+    let transform = backend.transform();
+    let software_cursor = backend.software_cursor();
     let trace_desktop =
         desktop_enabled && std::env::var("VEYRA_DESKTOP_TRACE").as_deref() == Ok("1");
     let monitor = if desktop_enabled && capture.is_none() {
@@ -678,7 +629,7 @@ pub fn run(desktop_enabled: bool, open_files: bool, open_settings: bool, open_in
     let mut clock = (desktop_enabled && capture.is_none()).then(|| Clock::new(epoch));
     let trace_perf = std::env::var("VEYRA_PERF_TRACE").as_deref() == Ok("1");
     // Off until the measured full/partial parity & performance gate is accepted.
-    let redraw_mode = if desktop_enabled {
+    let redraw_mode = if desktop_enabled && !software_cursor {
         RedrawMode::parse(std::env::var("VEYRA_PARTIAL_REDRAW").ok().as_deref())
     } else {
         RedrawMode::Off
@@ -799,7 +750,7 @@ pub fn run(desktop_enabled: bool, open_files: bool, open_settings: bool, open_in
         let timeout = if secure_at_wake {
             // Client commits still dispatch, but desktop animation/notification
             // timers do not wake the renderer under an opaque secure screen.
-            let drawable = backend.window_size();
+            let drawable = backend.size();
             let secure_pending_timeout = (drawable.w > 0 && drawable.h > 0 &&
                 (secure_black_pending || secure_ui_pending || secure_entrance.pending()))
                 .then(|| next_frame.saturating_duration_since(now));
@@ -810,7 +761,7 @@ pub fn run(desktop_enabled: bool, open_files: bool, open_settings: bool, open_in
             launch_timeout,
             render_timeout,
             (modal_at_wake && power_entrance.pending() && {
-                let drawable=backend.window_size(); drawable.w>0 && drawable.h>0
+                let drawable=backend.size(); drawable.w>0 && drawable.h>0
             }).then(|| next_frame.saturating_duration_since(now)),
             (state.overview_frame_due() || state.space_slide_due())
                 .then(|| next_frame.saturating_duration_since(now)),
@@ -853,7 +804,7 @@ pub fn run(desktop_enabled: bool, open_files: bool, open_settings: bool, open_in
             ::winit::window::CursorIcon::Default
         } else { state.edge_resize_cursor() };
         if next_cursor != cursor {
-            backend.window().set_cursor(next_cursor);
+            backend.set_cursor(next_cursor);
             cursor = next_cursor;
         }
         let watched_pid = files_menu_source.as_ref().map(|(pid, _)| *pid);
@@ -944,7 +895,7 @@ pub fn run(desktop_enabled: bool, open_files: bool, open_settings: bool, open_in
             // This is an independent render path: no client element collection,
             // callbacks, thumbnail, wallpaper from DesktopRender, Dock or popup.
             let _ = state.take_window_transitions();
-            let size = backend.window_size();
+            let size = backend.size();
             let host_epoch = host_damage_epoch.get();
             let feedback = state.session_primary_feedback();
             let auth = state.session_auth_view();
@@ -967,7 +918,7 @@ pub fn run(desktop_enabled: bool, open_files: bool, open_settings: bool, open_in
                     if secure_black_pending {
                         {
                             let (renderer, mut framebuffer) = backend.bind()?;
-                            let mut frame = renderer.render(&mut framebuffer, size, Transform::Flipped180)?;
+                            let mut frame = renderer.render(&mut framebuffer, size, transform)?;
                             frame.clear(Color32F::new(0.,0.,0.,1.), &[damage])?;
                             // Security transition: do not discard Smithay's
                             // completion fence before submitting the black buffer.
@@ -1006,8 +957,11 @@ pub fn run(desktop_enabled: bool, open_files: bool, open_settings: bool, open_in
                         let ui = {
                             let (renderer,mut framebuffer)=backend.bind()?;
                             session_render.prepare_secure(renderer,layout,size,state.scale,dark,view);
-                            let mut frame=renderer.render(&mut framebuffer,size,Transform::Flipped180)?;
+                            let mut frame=renderer.render(&mut framebuffer,size,transform)?;
                             let ui=session_render.draw_secure(&mut frame,size,state.scale,opacity)?;
+                            if software_cursor && session_screen != veyra_shell::SessionScreen::Sleeping {
+                                crate::display_backend::draw_pointer(&mut frame, state.pointer_screen_position(), state.scale, size, cursor)?;
+                            }
                             frame.finish()?.wait()?;
                             ui
                         };
@@ -1026,7 +980,7 @@ pub fn run(desktop_enabled: bool, open_files: bool, open_settings: bool, open_in
                 if let Err(error) = paint_result {
                     // If even a black clear/submit fails, hiding the enclosing
                     // nested window is safer than exposing its last client frame.
-                    backend.window().set_visible(false);
+                    backend.hide_on_secure_failure();
                     return Err(error);
                 }
                 last_secure_size=Some(size);
@@ -1161,7 +1115,7 @@ pub fn run(desktop_enabled: bool, open_files: bool, open_settings: bool, open_in
             let external = presentation.external_factors();
             let pose = (factors, external);
             window_motions.settle(&state.tiles, now);
-            let size = backend.window_size();
+            let size = backend.size();
             if size.w == 0 || size.h == 0 {
                 state.dirty = false;
                 last_presentation = presentation;
@@ -1176,9 +1130,8 @@ pub fn run(desktop_enabled: bool, open_files: bool, open_settings: bool, open_in
             let mut pose_tag = String::new();
             let mut selection = Selection::new(redraw_mode);
             let mut plan_us = 0;
-            // Only compare the handle while its owning Winit backend is alive;
-            // do not dereference or retain it past this swap.
-            let target_surface = backend.egl_surface().get_surface_handle();
+            // Age is tied to the selected output target and this present only.
+            let age_source = backend.age_source();
             let mut plan = DamagePlan::full(damage, if partial_redraw { "scene" } else { "off" });
             let mut updates_us = 0;
             let mut repaint_with_fallback = false;
@@ -1646,7 +1599,7 @@ pub fn run(desktop_enabled: bool, open_files: bool, open_settings: bool, open_in
                 if trace_perf {
                     updates_us = prepare_start.elapsed().as_micros();
                 }
-                let mut frame = renderer.render(&mut framebuffer, size, Transform::Flipped180)?;
+                let mut frame = renderer.render(&mut framebuffer, size, transform)?;
                 if report_renderer {
                     // Query once on the actual draw context, before the first
                     // presented frame; no sampling/GL state changes in motion.
@@ -1774,7 +1727,7 @@ pub fn run(desktop_enabled: bool, open_files: bool, open_settings: bool, open_in
                         }
                     }
                     if !veto && !force_unknown_age {
-                        age = bound_back_buffer_age(&frame, target_surface);
+                        age = age_source.bound_age(&frame);
                     }
                     if adaptive && !veto && !matches!(age, Some(1..=3)) {
                         veto = true;
@@ -1986,7 +1939,11 @@ pub fn run(desktop_enabled: bool, open_files: bool, open_settings: bool, open_in
                     plan = DamagePlan::full(damage, "scissor");
                     paint(&mut frame)?;
                 }
-                let _ = frame.finish()?;
+                if software_cursor {
+                    crate::display_backend::draw_pointer(&mut frame, state.pointer_screen_position(), state.scale, size, cursor)?;
+                }
+                let sync = frame.finish()?;
+                if software_cursor { sync.wait()?; }
             }
             let submit_start = Instant::now();
             backend.submit(Some(&[plan.paint]))?;

@@ -40,11 +40,10 @@ use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::{
     backend::{
         input::{
-            self, AbsolutePositionEvent, Event, KeyboardKeyEvent, PointerAxisEvent,
-            PointerButtonEvent,
+            self, AbsolutePositionEvent, Event, InputBackend, KeyboardKeyEvent, PointerAxisEvent,
+            PointerButtonEvent, PointerMotionEvent,
         },
         renderer::utils::on_commit_buffer_handler,
-        winit::WinitInput,
     },
     delegate_compositor, delegate_data_device, delegate_output, delegate_seat, delegate_shm,
     delegate_xdg_shell,
@@ -936,6 +935,9 @@ impl State {
         })
     }
     pub fn resize(&mut self, size: Size<i32, Physical>, scale: f64) {
+        self.resize_with_refresh(size, scale, 60_000);
+    }
+    pub(crate) fn resize_with_refresh(&mut self, size: Size<i32, Physical>, scale: f64, refresh: i32) {
         if size.w == 0 || size.h == 0 {
             return;
         }
@@ -958,7 +960,7 @@ impl State {
             .into();
         let mode = Mode {
             size,
-            refresh: 60_000,
+            refresh,
         };
         self.output.change_current_state(
             Some(mode),
@@ -6692,7 +6694,119 @@ impl State {
         }
         self.change_focus(None, SERIAL_COUNTER.next_serial());
     }
-    pub fn input(&mut self, event: input::InputEvent<WinitInput>) {
+    pub(crate) fn pointer_screen_position(&self) -> Point<f64, Logical> {
+        self.pointer_pos
+    }
+    // One pointer path for nested and native relative/absolute motion: same
+    // focus, system modal, drag, window resize and Dock rules.
+    fn pointer_motion(&mut self, position: Point<f64, Logical>, serial: Serial, time: u32) {
+        let primary_before = self
+            .session_input_blocked()
+            .then(|| self.session_primary_feedback());
+        self.pointer_pos = position;
+        if let Some(before) = primary_before {
+            self.session_feedback_changed(before);
+            return;
+        }
+        if let Some((_, native)) = self.files_dnd_source.as_ref() {
+            let native = *native;
+            let blocked = self.dock_occludes_pointer()
+                || self.status_button_at_pointer().is_some()
+                || self.status_open().is_some()
+                || self.banner_occludes_pointer()
+                || self.animated_window_at_pointer();
+            let under = (!blocked)
+                .then(|| self.under())
+                .flatten()
+                .map(|(_, surface, loc)| (surface, loc))
+                .filter(|(surface, _)| {
+                    let owned = self.desktop.as_ref().is_some_and(|d| {
+                        d.owns_surface(DesktopApp::Files, surface, &self.display_handle)
+                    });
+                    native == owned
+                });
+            if let Some(p) = self.seat.get_pointer() {
+                if p.is_grabbed() {
+                    p.motion(
+                        self,
+                        under,
+                        &MotionEvent {
+                            location: self.pointer_pos,
+                            serial,
+                            time: time,
+                        },
+                    );
+                    p.frame(self);
+                    return;
+                }
+            }
+            self.files_dnd_source = None;
+        }
+        self.dock_hover_enabled = true;
+        if self.workspace_motion(serial, time) {
+            self.dock_hover_enabled = false;
+            return;
+        }
+        self.update_dock_drag();
+        self.update_dock_context_hover();
+        if self.resize_grab.is_some() {
+            self.request_edge_resize(true);
+            return;
+        }
+        self.update_arrange_popup(Instant::now());
+        self.control_motion();
+        self.update_app_menu_hover();
+        self.update_input_menu_hover();
+        self.title_clicks.motion(self.pointer_pos);
+        self.update_live_notification_hover(self.presented_notification_x());
+        let over_banner = self.banner_occludes_pointer();
+        self.update_banner_hover(over_banner, Instant::now());
+        let (min_y, max_y) = self.move_y_bounds();
+        if let Some((window, delta)) = &self.drag {
+            if let Some(t) = self.tiles.iter_mut().find(|t| t.window == *window) {
+                let p = self.pointer_pos - *delta;
+                t.pos = Self::clamp_tile_origin(
+                    t,
+                    self.extent,
+                    (p.x.round() as i32, p.y.round() as i32).into(),
+                    min_y,
+                    max_y,
+                );
+                self.dirty = true;
+            }
+        }
+        self.update_external_hover();
+        if let Some(p) = self.seat.get_pointer() {
+            let focus = if !p.is_grabbed()
+                && self.drag.is_none()
+                && (self.status_open().is_some()
+                    || self.dock_context.is_some()
+                    || self.dock_drag.as_ref().is_some_and(|drag| drag.active)
+                    || self.departing_panel_at_pointer()
+                    || self.status_button_at_pointer().is_some()
+                    || self.banner_occludes_pointer()
+                    || self.dock_occludes_pointer()
+                    || self.animated_window_at_pointer()
+                    || self.arrangement_at_pointer())
+            {
+                None
+            } else {
+                self.under().map(|(_, surface, loc)| (surface, loc))
+            };
+            p.motion(
+                self,
+                focus,
+                &MotionEvent {
+                    location: self.pointer_pos,
+                    serial,
+                    time: time,
+                },
+            );
+            p.frame(self);
+        }
+    }
+
+    pub fn input<B: InputBackend>(&mut self, event: input::InputEvent<B>) {
         let serial = SERIAL_COUNTER.next_serial();
         match event {
             input::InputEvent::Keyboard { event } => {
@@ -6968,109 +7082,15 @@ impl State {
                 }
             }
             input::InputEvent::PointerMotionAbsolute { event } => {
-                let primary_before = self
-                    .session_input_blocked()
-                    .then(|| self.session_primary_feedback());
-                self.pointer_pos = event.position_transformed(self.extent);
-                if let Some(before) = primary_before {
-                    self.session_feedback_changed(before);
-                    return;
-                }
-                if let Some((_, native)) = self.files_dnd_source.as_ref() {
-                    let native = *native;
-                    let blocked = self.dock_occludes_pointer()
-                        || self.status_button_at_pointer().is_some()
-                        || self.status_open().is_some()
-                        || self.banner_occludes_pointer()
-                        || self.animated_window_at_pointer();
-                    let under = (!blocked)
-                        .then(|| self.under())
-                        .flatten()
-                        .map(|(_, surface, loc)| (surface, loc))
-                        .filter(|(surface, _)| {
-                            let owned = self.desktop.as_ref().is_some_and(|d| {
-                                d.owns_surface(DesktopApp::Files, surface, &self.display_handle)
-                            });
-                            native == owned
-                        });
-                    if let Some(p) = self.seat.get_pointer() {
-                        if p.is_grabbed() {
-                            p.motion(
-                                self,
-                                under,
-                                &MotionEvent {
-                                    location: self.pointer_pos,
-                                    serial,
-                                    time: event.time_msec(),
-                                },
-                            );
-                            p.frame(self);
-                            return;
-                        }
-                    }
-                    self.files_dnd_source = None;
-                }
-                self.dock_hover_enabled = true;
-                if self.workspace_motion(serial, event.time_msec()) {
-                    self.dock_hover_enabled = false;
-                    return;
-                }
-                self.update_dock_drag();
-                self.update_dock_context_hover();
-                if self.resize_grab.is_some() {
-                    self.request_edge_resize(true);
-                    return;
-                }
-                self.update_arrange_popup(Instant::now());
-                self.control_motion();
-                self.update_app_menu_hover();
-                self.update_input_menu_hover();
-                self.title_clicks.motion(self.pointer_pos);
-                self.update_live_notification_hover(self.presented_notification_x());
-                let over_banner = self.banner_occludes_pointer();
-                self.update_banner_hover(over_banner, Instant::now());
-                let (min_y, max_y) = self.move_y_bounds();
-                if let Some((window, delta)) = &self.drag {
-                    if let Some(t) = self.tiles.iter_mut().find(|t| t.window == *window) {
-                        let p = self.pointer_pos - *delta;
-                        t.pos = Self::clamp_tile_origin(
-                            t,
-                            self.extent,
-                            (p.x.round() as i32, p.y.round() as i32).into(),
-                            min_y,
-                            max_y,
-                        );
-                        self.dirty = true;
-                    }
-                }
-                self.update_external_hover();
-                if let Some(p) = self.seat.get_pointer() {
-                    let focus = if !p.is_grabbed()
-                        && self.drag.is_none()
-                        && (self.status_open().is_some()
-                            || self.dock_context.is_some()
-                            || self.dock_drag.as_ref().is_some_and(|drag| drag.active)
-                            || self.departing_panel_at_pointer()
-                            || self.status_button_at_pointer().is_some()
-                            || self.banner_occludes_pointer()
-                            || self.dock_occludes_pointer()
-                            || self.animated_window_at_pointer()
-                            || self.arrangement_at_pointer())
-                    {
-                        None
-                    } else {
-                        self.under().map(|(_, surface, loc)| (surface, loc))
-                    };
-                    p.motion(
-                        self,
-                        focus,
-                        &MotionEvent {
-                            location: self.pointer_pos,
-                            serial,
-                            time: event.time_msec(),
-                        },
-                    );
-                    p.frame(self);
+                self.pointer_motion(event.position_transformed(self.extent), serial, event.time_msec());
+            }
+            input::InputEvent::PointerMotion { event } => {
+                // Winit supplies absolute coordinates; libinput supplies accelerated
+                // relative deltas from physical mice and touchpads.
+                if let Some(position) = crate::display_backend::relative_pointer_position(
+                    self.pointer_pos, event.delta(), self.extent,
+                ) {
+                    self.pointer_motion(position, serial, event.time_msec());
                 }
             }
             input::InputEvent::PointerButton { event } => {

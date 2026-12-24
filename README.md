@@ -126,3 +126,7 @@ python scripts/veyra-update.py install
 ```
 
 The updater verifies GitHub build provenance, never uses sudo, never modifies the host OS or real disks, and switches the local preview version only after verification. Rollback is supported. Source distributions omit local build caches, personal QA captures, raw benchmark logs, and the separate reference concept HTML; the required original wallpaper rasters and third-party asset license notices are included.
+
+### Experimental native display
+
+The optional `native-drm` feature runs Veyra directly on DRM/KMS, GBM/EGL and libinput in an explicitly authorized dedicated console. See [native display validation and diskless QEMU smoke](docs/native-session-stage-20261224.md). This is not yet an installable OS or ISO; the published preview remains nested.

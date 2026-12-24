@@ -4,6 +4,13 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
+[features]
+# Explicit development build. Ordinary desktop preview packages remain nested.
+native-drm = [
+    "smithay/backend_drm", "smithay/backend_gbm", "smithay/backend_libinput",
+    "smithay/backend_session_libseat", "smithay/backend_udev",
+]
+
 [dependencies]
 smithay = { version = "=0.7.0", default-features = false, features = ["backend_winit", "desktop", "wayland_frontend"] }
 winit = { version = "0.30", default-features = false, features = ["wayland", "wayland-dlopen", "x11"] }
