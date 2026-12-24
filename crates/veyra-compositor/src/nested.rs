@@ -260,6 +260,7 @@ pub(crate) fn run_with_output<B: DisplayBackend>(desktop_enabled: bool, open_fil
     state.resize_with_refresh(backend.size(), backend.scale(), backend.refresh_mhz());
     let transform = backend.transform();
     let software_cursor = backend.software_cursor();
+    if software_cursor { state.initialize_native_pointer(); }
     let trace_desktop =
         desktop_enabled && std::env::var("VEYRA_DESKTOP_TRACE").as_deref() == Ok("1");
     let monitor = if desktop_enabled && capture.is_none() {
@@ -653,6 +654,7 @@ pub(crate) fn run_with_output<B: DisplayBackend>(desktop_enabled: bool, open_fil
     let dock_reduced = std::env::var("VEYRA_REDUCE_MOTION").as_deref() == Ok("1");
     let mut motion = DockMotion::with_reduced_labels(dock_reduced);
     let mut cursor = ::winit::window::CursorIcon::Default;
+    let mut cursor_atlas = crate::native_cursor::CursorAtlas::default();
     let mut window_motions = windows::Motions::new();
     // Pose formatting is solely a pixel-QA aid; disable separately in
     // benchmarks so trace formatting does not differ from the baseline.
@@ -685,6 +687,7 @@ pub(crate) fn run_with_output<B: DisplayBackend>(desktop_enabled: bool, open_fil
     let mut last_secure_feedback = None;
     let mut last_secure_auth = None;
     let mut last_secure_input_source = None;
+    let mut last_secure_pointer = None;
     // Independent finite render entrances. Auth/hover changes only invalidate
     // the current layer; they never restart its entrance clock.
     let mut secure_entrance = crate::session_render::Entrance::new(140, Duration::from_millis(180), true);
@@ -806,6 +809,10 @@ pub(crate) fn run_with_output<B: DisplayBackend>(desktop_enabled: bool, open_fil
         if next_cursor != cursor {
             backend.set_cursor(next_cursor);
             cursor = next_cursor;
+            if software_cursor {
+                state.dirty = true;
+                if trace_desktop { eprintln!("native cursor shape={cursor:?}"); }
+            }
         }
         let watched_pid = files_menu_source.as_ref().map(|(pid, _)| *pid);
         if state.files_menu_pid() != watched_pid {
@@ -900,13 +907,14 @@ pub(crate) fn run_with_output<B: DisplayBackend>(desktop_enabled: bool, open_fil
             let feedback = state.session_primary_feedback();
             let auth = state.session_auth_view();
             let input_source = state.secure_input_source_indicator();
+            let secure_pointer = (software_cursor && session_screen != SessionScreen::Sleeping).then(|| state.pointer_screen_position());
             let ui_due = secure_ui_pending && now >= next_frame;
             let entrance_due = secure_entrance.pending() && now >= next_frame;
             let must_paint = secure_black_pending || ui_due || entrance_due || last_secure_size != Some(size)
                 || last_secure_scale != Some(state.scale.to_bits())
                 || last_secure_host_epoch != Some(host_epoch) || clock_changed
                 || last_secure_feedback != Some(feedback) || last_secure_auth != Some(auth)
-                || last_secure_input_source != Some(input_source);
+                || last_secure_input_source != Some(input_source) || last_secure_pointer != secure_pointer;
             // Respect the finite one-frame barrier even if a host redraw or
             // unrelated client's commit wakes the event loop early.
             if must_paint && (secure_black_pending || !secure_ui_pending || ui_due)
@@ -957,10 +965,11 @@ pub(crate) fn run_with_output<B: DisplayBackend>(desktop_enabled: bool, open_fil
                         let ui = {
                             let (renderer,mut framebuffer)=backend.bind()?;
                             session_render.prepare_secure(renderer,layout,size,state.scale,dark,view);
+                            if secure_pointer.is_some() { cursor_atlas.prepare(renderer,state.scale,cursor)?; }
                             let mut frame=renderer.render(&mut framebuffer,size,transform)?;
                             let ui=session_render.draw_secure(&mut frame,size,state.scale,opacity)?;
                             if software_cursor && session_screen != veyra_shell::SessionScreen::Sleeping {
-                                crate::display_backend::draw_pointer(&mut frame, state.pointer_screen_position(), state.scale, size, cursor)?;
+                                cursor_atlas.draw(&mut frame, state.pointer_screen_position(), state.scale, size, cursor)?;
                             }
                             frame.finish()?.wait()?;
                             ui
@@ -989,6 +998,7 @@ pub(crate) fn run_with_output<B: DisplayBackend>(desktop_enabled: bool, open_fil
                 last_secure_feedback=Some(feedback);
                 last_secure_auth=Some(auth);
                 last_secure_input_source=Some(input_source);
+                last_secure_pointer=secure_pointer;
                 // Measure the secure barrier after the actual submit, not
                 // before font upload or GPU work. The optional entrance is
                 // finite; sleeping stays event-driven and black.
@@ -1599,6 +1609,7 @@ pub(crate) fn run_with_output<B: DisplayBackend>(desktop_enabled: bool, open_fil
                 if trace_perf {
                     updates_us = prepare_start.elapsed().as_micros();
                 }
+                if software_cursor { cursor_atlas.prepare(renderer,state.scale,cursor)?; }
                 let mut frame = renderer.render(&mut framebuffer, size, transform)?;
                 if report_renderer {
                     // Query once on the actual draw context, before the first
@@ -1940,7 +1951,7 @@ pub(crate) fn run_with_output<B: DisplayBackend>(desktop_enabled: bool, open_fil
                     paint(&mut frame)?;
                 }
                 if software_cursor {
-                    crate::display_backend::draw_pointer(&mut frame, state.pointer_screen_position(), state.scale, size, cursor)?;
+                    cursor_atlas.draw(&mut frame, state.pointer_screen_position(), state.scale, size, cursor)?;
                 }
                 let sync = frame.finish()?;
                 if software_cursor { sync.wait()?; }

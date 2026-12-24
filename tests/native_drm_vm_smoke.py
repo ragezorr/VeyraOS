@@ -29,6 +29,8 @@ def run(args):
                   "-no-reboot","-nodefaults","-display","none","-nic","none",
                   "-device","virtio-vga","-device","virtio-keyboard-pci","-device","virtio-mouse-pci",
                   "-serial","file:"+str(log),"-qmp","unix:"+str(path)+",server=on,wait=off"]
+        if args.cursor_qa:
+            command+=["-device","virtio-tablet-pci"]
         if args.iso:
             vars_file=out/"OVMF_VARS.private.fd"
             shutil.copyfile(args.ovmf_vars,vars_file)
@@ -95,6 +97,47 @@ def run(args):
                 time.sleep(.3)
                 dim3,pointer=capture("03-pointer")
                 assert dim3==dim and pointer!=welcome
+                if args.cursor_qa:
+                    def move_abs(x,y):
+                        before=read_log().count("native DRM frame presented")
+                        qmp("input-send-event",{"events":[
+                            {"type":"abs","data":{"axis":"x","value":round(x*32767/(dim[0]-1))}},
+                            {"type":"abs","data":{"axis":"y","value":round(y*32767/(dim[1]-1))}}]})
+                        wait(lambda t:t.count("native DRM frame presented")>before,"Absolute move changed native scanout",45)
+                        time.sleep(2.5)
+                    move_abs(855,420)
+                    capture("04-arrow")
+                    # No drag or disk operation. Hover only on the real
+                    # bottom-right edge of the standard 740x548 app window.
+                    move_abs(766,578)
+                    wait(lambda t:flip_after(t,"native cursor shape=NwseResize"),"Presented diagonal resize cursor",45)
+                    capture("05-resize")
+                    def enter_step(name):
+                        qmp("send-key",{"keys":[{"type":"qcode","data":"ret"}],"hold-time":100})
+                        wait(lambda t:flip_after(t,"installer step="+name),"Account navigation "+name,45)
+                    move_abs(855,420)
+                    for step in ["Keyboard","KeyboardOffer","Region","Disk"]:
+                        enter_step(step)
+                    # Select the existing non-bootable test image row, then
+                    # navigate only to the Account page. Never activate install.
+                    def key_and_flip(key):
+                        before=read_log().count("native DRM frame presented")
+                        qmp("send-key",{"keys":[{"type":"qcode","data":key}],"hold-time":150})
+                        wait(lambda t:t.count("native DRM frame presented")>before,
+                             "Keyboard action "+key,45)
+                        time.sleep(2.0)
+                    # Keyboard traversal avoids button-debounce of software
+                    # emulation. Order is Test, Back, Next after Test chosen.
+                    for key in ["tab","spc","tab","tab"]:
+                        key_and_flip(key)
+                    enter_step("Account")
+                    move_abs(445,250)
+                    t=wait(lambda t:"installer named cursor=Text" in t and flip_after(t,"native cursor shape=Text"),
+                           "Presented I-beam from real Wayland cursor-shape request",45)
+                    capture("06-text")
+                    assert "installer step=Installing" not in t
+                    (out/"cursor-acceptance.json").write_text(json.dumps({"arrow":True,"diagonal_resize":True,
+                       "wayland_named_text":True,"raw_disks":False},indent=2))
                 flips=[line for line in t.splitlines() if "native DRM frame presented" in line]
                 assert len(flips)>=3
                 if args.require_glass:
@@ -120,6 +163,7 @@ if __name__=="__main__":
     p.add_argument("--ovmf-code",type=Path)
     p.add_argument("--ovmf-vars",type=Path)
     p.add_argument("--require-glass",action="store_true")
+    p.add_argument("--cursor-qa",action="store_true")
     p.add_argument("--out",type=Path,required=True)
     p.add_argument("--qemu",type=Path,default=Path("/usr/bin/qemu-system-x86_64"))
     p.add_argument("--firmware",type=Path)

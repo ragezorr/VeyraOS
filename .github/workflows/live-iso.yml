@@ -73,7 +73,7 @@ jobs:
           (cd target/ci-live-artifact; sha256sum --check SHA256SUMS)
           iso=$(find target/ci-live-artifact -maxdepth 1 -type f -name '*.iso' -print -quit)
           test -n "$iso"
-          python tests/native_drm_vm_smoke.py --iso "$iso" --ovmf-code /usr/share/OVMF/OVMF_CODE_4M.fd --ovmf-vars /usr/share/OVMF/OVMF_VARS_4M.fd --out target/ci-live-acceptance --memory 3000 --require-glass
+          python tests/native_drm_vm_smoke.py --iso "$iso" --ovmf-code /usr/share/OVMF/OVMF_CODE_4M.fd --ovmf-vars /usr/share/OVMF/OVMF_VARS_4M.fd --out target/ci-live-acceptance --memory 3000 --require-glass --cursor-qa
           ffmpeg -hide_banner -loglevel error -i target/ci-live-acceptance/03-pointer.ppm target/ci-live-acceptance/live-uefi.png
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
@@ -81,6 +81,7 @@ jobs:
           name: veyra-live-uefi-proof
           path: |
             target/ci-live-acceptance/acceptance.json
+            target/ci-live-acceptance/cursor-acceptance.json
             target/ci-live-acceptance/serial.log
             target/ci-live-acceptance/qemu.log
             target/ci-live-acceptance/live-uefi.png

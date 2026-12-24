@@ -7,6 +7,7 @@ mod clock_status;
 mod desktop_policy;
 mod desktop_render;
 mod display_backend;
+mod native_cursor;
 mod dock_damage;
 mod dock_glass;
 mod dock_launch;

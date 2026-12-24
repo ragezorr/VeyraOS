@@ -762,6 +762,8 @@ pub struct State {
     workspace_shift_keys: BTreeSet<u32>,
     pub running: bool,
     pointer_pos: Point<f64, Logical>,
+    client_cursor_icon: winit::window::CursorIcon,
+    _cursor_shapes: smithay::wayland::cursor_shape::CursorShapeManagerState,
     pub scale: f64,
     extent: Size<i32, Logical>,
     focus: Option<Window>,
@@ -870,6 +872,8 @@ impl State {
             workspace_shift_keys: BTreeSet::new(),
             running: true,
             pointer_pos: (0., 0.).into(),
+            client_cursor_icon: winit::window::CursorIcon::Default,
+            _cursor_shapes: smithay::wayland::cursor_shape::CursorShapeManagerState::new::<Self>(dh),
             scale: 1.,
             extent: (1, 1).into(),
             focus: None,
@@ -1841,10 +1845,19 @@ impl State {
             .external_header_at_pointer()
             .map(|(window, _, _)| window)
             .or_else(|| self.under().map(|(window, _, _)| window));
-        window
+        let edge = window
             .and_then(|window| self.tiles.iter().find(|tile| tile.window == window))
-            .and_then(|tile| self.resize_hit(tile))
-            .map_or(winit::window::CursorIcon::Default, ResizeEdges::cursor)
+            .and_then(|tile| self.resize_hit(tile));
+        if let Some(edge) = edge { return edge.cursor(); }
+        // An app can request a named shape only while the actual pointer
+        // focuses its surface. Window decorations/system UI keep ownership.
+        if self.external_header_at_pointer().is_none()
+            && let Some((_, surface, _)) = self.under()
+            && self.seat.get_pointer().and_then(|p|p.current_focus()).as_ref() == Some(&surface)
+        {
+            return self.client_cursor_icon;
+        }
+        winit::window::CursorIcon::Default
     }
 
     fn begin_edge_resize(&mut self, window: &Window, serial: Serial, time: u32) -> bool {
@@ -6694,6 +6707,10 @@ impl State {
         }
         self.change_focus(None, SERIAL_COUNTER.next_serial());
     }
+    pub(crate) fn initialize_native_pointer(&mut self) {
+        self.pointer_pos = (f64::from(self.extent.w.saturating_sub(1)) / 2.,
+            f64::from(self.extent.h.saturating_sub(1)) / 2.).into();
+    }
     pub(crate) fn pointer_screen_position(&self) -> Point<f64, Logical> {
         self.pointer_pos
     }
@@ -8254,8 +8271,19 @@ impl SeatHandler for State {
             },
         );
     }
-    fn cursor_image(&mut self, _: &Seat<Self>, _: smithay::input::pointer::CursorImageStatus) {}
+    fn cursor_image(&mut self, _: &Seat<Self>, image: smithay::input::pointer::CursorImageStatus) {
+        use smithay::input::pointer::CursorImageStatus;
+        // Named requests have Smithay focus/serial validation. Custom surface
+        // and hidden requests retain the existing visible compositor fallback.
+        let next=match image {
+            CursorImageStatus::Named(icon) if !self.session_input_blocked() => icon,
+            _ => winit::window::CursorIcon::Default,
+        };
+        if self.client_cursor_icon!=next {self.client_cursor_icon=next;self.dirty=true;}
+    }
 }
+impl smithay::wayland::tablet_manager::TabletSeatHandler for State {}
+smithay::delegate_cursor_shape!(State);
 delegate_compositor!(State);
 delegate_xdg_shell!(State);
 delegate_global_dispatch!(State: [ZxdgDecorationManagerV1: XdgDecorationManagerGlobalData] => XdgDecorationState);

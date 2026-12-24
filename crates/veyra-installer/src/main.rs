@@ -11,7 +11,7 @@ use smithay_client_toolkit::{
     seat::{
         Capability, SeatHandler, SeatState,
         keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers},
-        pointer::{PointerEvent, PointerEventKind, PointerHandler},
+        pointer::{PointerEvent, PointerEventKind, PointerHandler, cursor_shape::CursorShapeManager},
     },
     shell::{
         WaylandSurface,
@@ -37,6 +37,7 @@ use veyra_ui::{
     theme::{self, ThemeChoice},
 };
 use view::{Action, Scene};
+use smithay_client_toolkit::reexports::protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::{Shape as CursorShape, WpCursorShapeDeviceV1};
 use wayland_client::{
     Connection, Proxy, QueueHandle,
     globals::registry_queue_init,
@@ -57,6 +58,10 @@ struct App {
     keyboard: Option<wl_keyboard::WlKeyboard>,
     pointer: Option<wl_pointer::WlPointer>,
     pointer_seat: Option<wl_seat::WlSeat>,
+    cursor_manager: Option<CursorShapeManager>,
+    cursor_device: Option<WpCursorShapeDeviceV1>,
+    cursor_serial: Option<u32>,
+    last_cursor_shape: Option<CursorShape>,
     choices: Choices,
     password: secret::Secret,
     pending_keyboard: Option<veyra_installer::Keyboard>,
@@ -157,6 +162,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         keyboard: None,
         pointer: None,
         pointer_seat: None,
+        cursor_manager: CursorShapeManager::bind(&globals, &qh).ok(),
+        cursor_device: None,
+        cursor_serial: None,
+        last_cursor_shape: None,
         choices: Choices::default(),
         password: secret::Secret::default(),
         pending_keyboard: None,
@@ -832,8 +841,9 @@ impl SeatHandler for App {
         }
         if cap == Capability::Pointer && self.pointer.is_none() {
             self.pointer = self.seats.get_pointer(qh, &seat).ok();
-            if self.pointer.is_some() {
+            if let Some(pointer) = &self.pointer {
                 self.pointer_seat = Some(seat);
+                self.cursor_device=self.cursor_manager.as_ref().map(|m|m.get_shape_device(pointer,qh));
             }
         }
     }
@@ -852,6 +862,9 @@ impl SeatHandler for App {
             }
         }
         if cap == Capability::Pointer && self.pointer_seat.as_ref() == Some(&seat) {
+            if let Some(device)=self.cursor_device.take() { device.destroy(); }
+            self.cursor_serial=None;
+            self.last_cursor_shape=None;
             if let Some(p) = self.pointer.take() {
                 if p.version() >= 3 {
                     p.release()
@@ -952,8 +965,19 @@ impl PointerHandler for App {
             } else {
                 view::hit(&self.scene(), e.position)
             };
+            if let PointerEventKind::Enter {serial}=e.kind {
+                self.cursor_serial=Some(serial);
+                self.last_cursor_shape=None;
+            }
             match e.kind {
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+                    let shape=if hit.is_some_and(Action::is_field) { CursorShape::Text } else { CursorShape::Default };
+                    if self.last_cursor_shape!=Some(shape)
+                        && let (Some(device),Some(serial))=(&self.cursor_device,self.cursor_serial) {
+                        device.set_shape(serial,shape);
+                        self.last_cursor_shape=Some(shape);
+                        if self.trace {eprintln!("installer named cursor={shape:?}");}
+                    }
                     if self.hover != hit || self.chrome != chrome {
                         self.hover = hit;
                         self.chrome = chrome;
@@ -961,6 +985,8 @@ impl PointerHandler for App {
                     }
                 }
                 PointerEventKind::Leave { .. } => {
+                    self.cursor_serial=None;
+                    self.last_cursor_shape=None;
                     self.hover = None;
                     self.chrome = None;
                     self.pressed = None;
