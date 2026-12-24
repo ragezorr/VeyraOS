@@ -74,3 +74,31 @@ ESP, ext4 root and actual UUID fstab, UEFI systemd-boot and generic initramfs.
 The image-building script proves partition copies and filesystem readback and
 never accepts real block devices. Production user creation, dedicated disk
 writer and integration with the wizard remain disabled until VM acceptance.
+
+## Verified full Archiso .2 and installed QA disk
+
+CI revision `5526a867aaeb97f2d0cda172fdeb8fd083f8d8a6` masks
+`systemd-firstboot.service` in both roots, supplies UTC as a non-interactive
+default, and runs the UEFI smoke automatically. The earlier .1 ISO did
+load Arch but stopped at the console timezone prompt; it is superseded.
+
+- [Live ISO .2 and boot](https://github.com/ragezorr/VeyraOS/actions/runs/51594999937):
+  successful full ISO boot via OVMF, 1280×800, eight page flips, actual
+  keyboard and mouse response, verified Colloid core, active Dock glass,
+  no data disk or network attached. Actual screenshot and acceptance in
+  `target/iso-build-20261224/archiso-live2-proof/`.
+- [Independent installed payload and QA disk](https://github.com/ragezorr/VeyraOS/actions/runs/51594999615):
+  payload/manifest attestation succeeded; the QCOW2 checksum and image
+  check passed in CI. Two actual UEFI boots from the QA disk (no ISO)
+  reached the independent Veyra desktop at 1280×800, native artwork and
+  active glass. Original image unchanged; writable witness before and
+  after SHA256 `9011a54d4d7f30245565a2acf4925653f7a6ebad52092913165e72fcf8ca26a3`.
+  Proofs in `target/iso-build-20261224/installed-live2-proof/`.
+
+The above establishes an actual bootable live system and an independently
+bootable installed filesystem, **not** the actual disk-writing installer.
+The installer remains a test-image wizard. The privileged worker, verified
+target selection, user setup and offline install from ISO into a second
+virtual disk with a protected witness are required before installing on a
+physical separate drive. No physical block devices, firmware or host
+account/network configuration were changed.
