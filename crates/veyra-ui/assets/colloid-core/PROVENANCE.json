@@ -1,0 +1,1759 @@
+{
+  "theme": "Colloid",
+  "commit": "ceac6608ecd0e40025cbc2ebbd32bf0e0f4ebc6a",
+  "commit_date_utc": "2026-08-29T11:19:46Z",
+  "upstream_repository": "https://github.com/vinceliuice/Colloid-icon-theme",
+  "license": "GPL-3.0 (full upstream text and selected corresponding original SVG/alias source included; trademark rights separate)",
+  "palette": "Upstream default blue unmodified SVG; static full-canvas aspect fit only. Dark variants only actual upstream dark/* source, no invented dark app or MIME variants.",
+  "compiler": {
+    "renderer": "rsvg-convert version 2.63.5\n\nlibraries used:\n  cairo 1.18.6\n  pango 1.59.0\n  harfbuzz 15.2.0\n  fontconfig 2.18.4",
+    "source_validation": "pinned Git blob verified, bounded SVG node/depth/use counts, no scripts/DTDs/external resources, only validated static bounded embedded PNG data, no unknown ICC or APNG, time/memory limits; no installer or repository code execution",
+    "output": "static noninterlaced standard sRGB RGBA8, app320, file/places256; aspect-fit full source canvas with transparent centering only if needed; exact RGBA sample PNG lossless roundtrip for each. No generic plates on file art."
+  },
+  "scope": "Approved native application, folder, MIME and trash artwork only. Unrelated branded third-party apps and local user data excluded.",
+  "assets": {
+    "apps/file-manager.png": {
+      "source_path": "src/apps/scalable/file-manager.svg",
+      "source_git_blob": "44c42bb9d092bb2466016425eea68c58ff0086f8",
+      "source_sha256": "3118fafd1c345bf979f63e2837818aeef95626d99a0a042978e6e6f6f4afe773",
+      "mapping_kind": "upstream",
+      "upstream_alias_chain": [],
+      "png_sha256": "de1900a17260f027c329690be897acb828b38c6f4f4b99305709dbaa9b39f5f6",
+      "png_bytes": 10268,
+      "rendered_size": [
+        320,
+        320
+      ],
+      "canvas": [
+        320,
+        320
+      ],
+      "embedded_pngs": [
+        [
+          251,
+          251,
+          4496
+        ],
+        [
+          59,
+          10,
+          308
+        ]
+      ],
+      "alpha_bounds": {
+        "1": [
+          8,
+          10,
+          312,
+          320
+        ],
+        "128": [
+          20,
+          20,
+          300,
+          300
+        ],
+        "255": [
+          20,
+          20,
+          300,
+          299
+        ]
+      },
+      "alpha_min": 0,
+      "alpha_max": 255
+    },
+    "apps/notes.png": {
+      "source_path": "src/apps/scalable/basket.svg",
+      "source_git_blob": "7aaa1f4a8fdd2775c6c04f7ba4705d9425acb847",
+      "source_sha256": "da152df1e4ca0296b66109213272017bf6ae6530fe06170bd9269c525e7fe283",
+      "mapping_kind": "upstream-alias",
+      "upstream_alias_chain": [
+        "links/apps/scalable/notes.svg"
+      ],
+      "png_sha256": "6a93aa7becf1565f2aac8061af71f22bfb05213d821a43c7dcf49b9f6df5e00a",
+      "png_bytes": 14041,
+      "rendered_size": [
+        320,
+        320
+      ],
+      "canvas": [
+        320,
+        320
+      ],
+      "embedded_pngs": [
+        [
+          251,
+          251,
+          4496
+        ]
+      ],
+      "alpha_bounds": {
+        "1": [
+          8,
+          12,
+          312,
+          320
+        ],
+        "128": [
+          20,
+          20,
+          300,
+          300
+        ],
+        "255": [
+          20,
+          20,
+          300,
+          299
+        ]
+      },
+      "alpha_min": 0,
+      "alpha_max": 255
+    },
+    "apps/terminal.png": {
+      "source_path": "src/apps/scalable/terminal.svg",
+      "source_git_blob": "3af0b1400bed0910786dbf01fdea56b331377fb5",
+      "source_sha256": "0209ad29588c1c8ef254d4cd57d9914020ea20d28f53571360fdb015db9942ce",
+      "mapping_kind": "upstream",
+      "upstream_alias_chain": [],
+      "png_sha256": "cf52a4c511b4ea11462e9f3adea955f5bdb96f15feb59bfd4d57b86534beaceb",
+      "png_bytes": 11877,
+      "rendered_size": [
+        320,
+        320
+      ],
+      "canvas": [
+        320,
+        320
+      ],
+      "embedded_pngs": [
+        [
+          251,
+          251,
+          4496
+        ]
+      ],
+      "alpha_bounds": {
+        "1": [
+          3,
+          6,
+          317,
+          320
+        ],
+        "128": [
+          20,
+          20,
+          300,
+          300
+        ],
+        "255": [
+          20,
+          20,
+          300,
+          299
+        ]
+      },
+      "alpha_min": 0,
+      "alpha_max": 255
+    },
+    "apps/systemsettings.png": {
+      "source_path": "src/apps/scalable/preferences-system.svg",
+      "source_git_blob": "b599d37ccdc5ea09cbf58f234becd090c344b766",
+      "source_sha256": "8c76f8f1da3c19542cdb4d4357dc7704a7c1edc419175c85bd7ed60c1c8d119b",
+      "mapping_kind": "upstream-alias",
+      "upstream_alias_chain": [
+        "links/apps/scalable/systemsettings.svg"
+      ],
+      "png_sha256": "914dbcdc2f5aa9286ed719218dd57d9af3e06eb0397408323c7c1f4a55cea292",
+      "png_bytes": 21505,
+      "rendered_size": [
+        320,
+        320
+      ],
+      "canvas": [
+        320,
+        320
+      ],
+      "embedded_pngs": [
+        [
+          251,
+          251,
+          4496
+        ]
+      ],
+      "alpha_bounds": {
+        "1": [
+          8,
+          10,
+          312,
+          320
+        ],
+        "128": [
+          20,
+          20,
+          300,
+          300
+        ],
+        "255": [
+          20,
+          20,
+          300,
+          299
+        ]
+      },
+      "alpha_min": 0,
+      "alpha_max": 255
+    },
+    "places/folder.png": {
+      "source_path": "src/places/scalable/folder.svg",
+      "source_git_blob": "1529f6b718d926cf271cccebcc0fd0387d05e447",
+      "source_sha256": "5850412e4ae15548654562764969758fa03c31752fffcb3561af9c605d182fc0",
+      "mapping_kind": "upstream",
+      "upstream_alias_chain": [],
+      "png_sha256": "d28822abbd2d17af83aecf41bc153e01ad405b4a990ee8accee50ff252610f9e",
+      "png_bytes": 3783,
+      "rendered_size": [
+        256,
+        256
+      ],
+      "canvas": [
+        256,
+        256
+      ],
+      "embedded_pngs": [
+        [
+          59,
+          10,
+          308
+        ]
+      ],
+      "alpha_bounds": {
+        "1": [
+          16,
+          36,
+          240,
+          237
+        ],
+        "128": [
+          16,
+          36,
+          240,
+          220
+        ],
+        "255": [
+          16,
+          36,
+          240,
+          220
+        ]
+      },
+      "alpha_min": 0,
+      "alpha_max": 255
+    },
+    "places/folder-home.png": {
+      "source_path": "src/places/scalable/user-home.svg",
+      "source_git_blob": "ba93b9efd9e6c5a7dea4052283862a996383acd7",
+      "source_sha256": "9f48d4ade5ef345b0594704f29689132375d6b90fd2f70f2049cd58c77f813ac",
+      "mapping_kind": "veyra-semantic-role",
+      "upstream_alias_chain": [],
+      "png_sha256": "fd8ee396ada084853aa424d62fab4d0d723d408467eba9bd6eca209f2842a836",
+      "png_bytes": 5072,
+      "rendered_size": [
+        256,
+        256
+      ],
+      "canvas": [
+        256,
+        256
+      ],
+      "embedded_pngs": [
+        [
+          59,
+          10,
+          308
+        ]
+      ],
+      "alpha_bounds": {
+        "1": [
+          16,
+          36,
+          240,
+          237
+        ],
+        "128": [
+          16,
+          36,
+          240,
+          220
+        ],
+        "255": [
+          16,
+          36,
+          240,
+          220
+        ]
+      },
+      "alpha_min": 0,
+      "alpha_max": 255
+    },
+    "places/folder-desktop.png": {
+      "source_path": "src/places/scalable/user-desktop.svg",
+      "source_git_blob": "70b3158c5a0777ff7fb6e1e516b1d6d39b58bb1d",
+      "source_sha256": "c3bd5b09d7da08e1724ab3eed0b4099c49b92faf86e7b006875e5d4a81c15162",
+      "mapping_kind": "veyra-semantic-role",
+      "upstream_alias_chain": [],
+      "png_sha256": "2ed946befa06a6422f1785515a4f316c19b4c67377878114dd000e31b1af503f",
+      "png_bytes": 5119,
+      "rendered_size": [
+        256,
+        256
+      ],
+      "canvas": [
+        256,
+        256
+      ],
+      "embedded_pngs": [
+        [
+          59,
+          10,
+          308
+        ]
+      ],
+      "alpha_bounds": {
+        "1": [
+          16,
+          36,
+          240,
+          237
+        ],
+        "128": [
+          16,
+          36,
+          240,
+          220
+        ],
+        "255": [
+          16,
+          36,
+          240,
+          220
+        ]
+      },
+      "alpha_min": 0,
+      "alpha_max": 255
+    },
+    "places/folder-documents.png": {
+      "source_path": "src/places/scalable/folder-documents.svg",
+      "source_git_blob": "cdea0b160a0155279c985b82f8e340e972ce30a0",
+      "source_sha256": "ce69db145b9c24095ca0cdf2c756a1160e649fecdf9d6d764ef91342d0a79052",
+      "mapping_kind": "upstream",
+      "upstream_alias_chain": [],
+      "png_sha256": "167d09060fde9ae064f12def0ca89e9099823dec2af57dea8aeaf3259a768331",
+      "png_bytes": 5087,
+      "rendered_size": [
+        256,
+        256
+      ],
+      "canvas": [
+        256,
+        256
+      ],
+      "embedded_pngs": [
+        [
+          59,
+          10,
+          308
+        ]
+      ],
+      "alpha_bounds": {
+        "1": [
+          16,
+          36,
+          240,
+          237
+        ],
+        "128": [
+          16,
+          36,
+          240,
+          220
+        ],
+        "255": [
+          16,
+          36,
+          240,
+          220
+        ]
+      },
+      "alpha_min": 0,
+      "alpha_max": 255
+    },
+    "places/folder-download.png": {
+      "source_path": "src/places/scalable/folder-download.svg",
+      "source_git_blob": "1a70c8a63ce8af332e9a1dfb52759a68cda12d28",
+      "source_sha256": "98d9d5069c9f5683f5b0eabeb553aee14681f86bf97a1cae83a7673b57c8d434",
+      "mapping_kind": "upstream",
+      "upstream_alias_chain": [],
+      "png_sha256": "8998f0db49505727bbea1a8020d31e1e5aedfc7387665e0ec8a929ec9d465e43",
+      "png_bytes": 5784,
+      "rendered_size": [
+        256,
+        256
+      ],
+      "canvas": [
+        256,
+        256
+      ],
+      "embedded_pngs": [
+        [
+          59,
+          10,
+          308
+        ]
+      ],
+      "alpha_bounds": {
+        "1": [
+          16,
+          36,
+          240,
+          237
+        ],
+        "128": [
+          16,
+          36,
+          240,
+          220
+        ],
+        "255": [
+          16,
+          36,
+          240,
+          220
+        ]
+      },
+      "alpha_min": 0,
+      "alpha_max": 255
+    },
+    "places/folder-pictures.png": {
+      "source_path": "src/places/scalable/folder-images.svg",
+      "source_git_blob": "7982e6ab07ef5c6d466942d2315dabd1f518ee40",
+      "source_sha256": "0b4e6613a6683a17e0d73cd1d5daacd320460aa501d26ac5ec10bd36bf5b9cce",
+      "mapping_kind": "upstream-alias",
+      "upstream_alias_chain": [
+        "links/places/scalable/folder-pictures.svg"
+      ],
+      "png_sha256": "e897d899b5915efb050948fb0ae9daa25ad0245634df59c3785cc789ee76a8ff",
+      "png_bytes": 5588,
+      "rendered_size": [
+        256,
+        256
+      ],
+      "canvas": [
+        256,
+        256
+      ],
+      "embedded_pngs": [
+        [
+          59,
+          10,
+          308
+        ]
+      ],
+      "alpha_bounds": {
+        "1": [
+          16,
+          36,
+          240,
+          237
+        ],
+        "128": [
+          16,
+          36,
+          240,
+          220
+        ],
+        "255": [
+          16,
+          36,
+          240,
+          220
+        ]
+      },
+      "alpha_min": 0,
+      "alpha_max": 255
+    },
+    "places/folder-music.png": {
+      "source_path": "src/places/scalable/folder-music.svg",
+      "source_git_blob": "dd17284cc749d77def2f7525a6bb76757d3c6079",
+      "source_sha256": "7e20d39942f83f0a4eb5c847945e9e6d988f1ab9866095648b95ab8e19ab1463",
+      "mapping_kind": "upstream",
+      "upstream_alias_chain": [],
+      "png_sha256": "6511a892c5eb01e3be08cc765366c9de8ebb08465143d4ad9c1aa7ed0a9fd6e4",
+      "png_bytes": 5179,
+      "rendered_size": [
+        256,
+        256
+      ],
+      "canvas": [
+        256,
+        256
+      ],
+      "embedded_pngs": [
+        [
+          59,
+          10,
+          308
+        ]
+      ],
+      "alpha_bounds": {
+        "1": [
+          16,
+          36,
+          240,
+          237
+        ],
+        "128": [
+          16,
+          36,
+          240,
+          220
+        ],
+        "255": [
+          16,
+          36,
+          240,
+          220
+        ]
+      },
+      "alpha_min": 0,
+      "alpha_max": 255
+    },
+    "places/folder-videos.png": {
+      "source_path": "src/places/scalable/folder-videos.svg",
+      "source_git_blob": "e67bd4221d981f5febc71154942647cb3817e979",
+      "source_sha256": "d317ab1e311f08d5ce8ba0f998e287185f9968d00f30670cbf0d6258eee4db39",
+      "mapping_kind": "upstream",
+      "upstream_alias_chain": [],
+      "png_sha256": "6f2a1b6beae305adabe1e44cd0bf48a84c9bc9c3d5ca467e9ec90cbc7e9837df",
+      "png_bytes": 5350,
+      "rendered_size": [
+        256,
+        256
+      ],
+      "canvas": [
+        256,
+        256
+      ],
+      "embedded_pngs": [
+        [
+          59,
+          10,
+          308
+        ]
+      ],
+      "alpha_bounds": {
+        "1": [
+          16,
+          36,
+          240,
+          237
+        ],
+        "128": [
+          16,
+          36,
+          240,
+          220
+        ],
+        "255": [
+          16,
+          36,
+          240,
+          220
+        ]
+      },
+      "alpha_min": 0,
+      "alpha_max": 255
+    },
+    "places/folder-publicshare.png": {
+      "source_path": "src/places/scalable/folder-public.svg",
+      "source_git_blob": "83dbe10a00e0908c66a60fb9297da0c6ede7fa04",
+      "source_sha256": "915d75e8adb2a7078d1848a14fac804242b01d85dc1a43625a409415b8f73b49",
+      "mapping_kind": "veyra-semantic-role",
+      "upstream_alias_chain": [],
+      "png_sha256": "01a198f6320248da1cc95cbae555e041f9ef4901f6e9cfb2bc9e60c1c38d52c9",
+      "png_bytes": 7740,
+      "rendered_size": [
+        256,
+        256
+      ],
+      "canvas": [
+        256,
+        256
+      ],
+      "embedded_pngs": [
+        [
+          59,
+          10,
+          308
+        ]
+      ],
+      "alpha_bounds": {
+        "1": [
+          16,
+          36,
+          240,
+          237
+        ],
+        "128": [
+          16,
+          36,
+          240,
+          220
+        ],
+        "255": [
+          16,
+          36,
+          240,
+          220
+        ]
+      },
+      "alpha_min": 0,
+      "alpha_max": 255
+    },
+    "places/folder-templates.png": {
+      "source_path": "src/places/scalable/folder-templates.svg",
+      "source_git_blob": "d1ef73fe6d66a687c3c216b9cf160671df7869cf",
+      "source_sha256": "3d789a8c2274da7e1e7a1d958f5781cc2e5b49f43cfe06519cff6e5c24475ba0",
+      "mapping_kind": "upstream",
+      "upstream_alias_chain": [],
+      "png_sha256": "98c44de9ae6c5ad29977177c49d4f50534e65136f4cbedd904672296f123cfc1",
+      "png_bytes": 6101,
+      "rendered_size": [
+        256,
+        256
+      ],
+      "canvas": [
+        256,
+        256
+      ],
+      "embedded_pngs": [
+        [
+          59,
+          10,
+          308
+        ]
+      ],
+      "alpha_bounds": {
+        "1": [
+          16,
+          36,
+          240,
+          237
+        ],
+        "128": [
+          16,
+          36,
+          240,
+          220
+        ],
+        "255": [
+          16,
+          36,
+          240,
+          220
+        ]
+      },
+      "alpha_min": 0,
+      "alpha_max": 255
+    },
+    "places/trash.png": {
+      "source_path": "src/places/scalable/user-trash.svg",
+      "source_git_blob": "ac74e61fbc487596e9ce6f4175ec3c509b2d66b3",
+      "source_sha256": "1e09d5b16b739c69b7a17086aed0d44081e70dfd68dfa13da041a00bdd3424ed",
+      "mapping_kind": "veyra-semantic-role",
+      "upstream_alias_chain": [],
+      "png_sha256": "a334d6327aa2a80f8528ae5f93273095c5ed28a3fee37a15c83762e0fdc844ce",
+      "png_bytes": 7669,
+      "rendered_size": [
+        256,
+        256
+      ],
+      "canvas": [
+        256,
+        256
+      ],
+      "embedded_pngs": [
+        [
+          49,
+          21,
+          453
+        ]
+      ],
+      "alpha_bounds": {
+        "1": [
+          35,
+          12,
+          221,
+          256
+        ],
+        "128": [
+          36,
+          12,
+          220,
+          245
+        ]
+      },
+      "alpha_min": 0,
+      "alpha_max": 236
+    },
+    "places/trash-full.png": {
+      "source_path": "src/places/scalable/user-trash-full.svg",
+      "source_git_blob": "52940d77c416753ff4a6f122ae998438749afa41",
+      "source_sha256": "17d06808b471fc48923db8ac16e662cc908e0b94b250b844c3fa1b693de20979",
+      "mapping_kind": "veyra-semantic-role",
+      "upstream_alias_chain": [],
+      "png_sha256": "5360e014837c56efe50abbab71698fa36c9bf6d75abf880e73a71b66b0e93d90",
+      "png_bytes": 17182,
+      "rendered_size": [
+        256,
+        256
+      ],
+      "canvas": [
+        256,
+        256
+      ],
+      "embedded_pngs": [
+        [
+          49,
+          21,
+          453
+        ]
+      ],
+      "alpha_bounds": {
+        "1": [
+          35,
+          3,
+          221,
+          256
+        ],
+        "128": [
+          36,
+          4,
+          220,
+          245
+        ],
+        "255": [
+          47,
+          4,
+          203,
+          66
+        ]
+      },
+      "alpha_min": 0,
+      "alpha_max": 255
+    },
+    "places-dark/trash.png": {
+      "source_path": "dark/user-trash.svg",
+      "source_git_blob": "57820d3004527f8cacf358e5cd1d77e8acd6fa52",
+      "source_sha256": "7d3344a9231952f2609c6f93f9a99bf136343cef8b27ddb7258fa50ac41103f6",
+      "mapping_kind": "veyra-semantic-role-dark",
+      "upstream_alias_chain": [],
+      "png_sha256": "2d36015d30e6cc99a4ccd5766ac2286d908cb21d5209bc5d1a09e0b14d199f4a",
+      "png_bytes": 7508,
+      "rendered_size": [
+        256,
+        256
+      ],
+      "canvas": [
+        256,
+        256
+      ],
+      "embedded_pngs": [
+        [
+          49,
+          21,
+          453
+        ]
+      ],
+      "alpha_bounds": {
+        "1": [
+          35,
+          12,
+          221,
+          256
+        ],
+        "128": [
+          36,
+          12,
+          220,
+          245
+        ]
+      },
+      "alpha_min": 0,
+      "alpha_max": 237
+    },
+    "places-dark/trash-full.png": {
+      "source_path": "dark/user-trash-full.svg",
+      "source_git_blob": "b102fa0fc920f5a67b54be4272327824f04345be",
+      "source_sha256": "d5eb911d1f48d86aa100bd4f3ab0c78f6880218ca0e598ade7759232000bd857",
+      "mapping_kind": "veyra-semantic-role-dark",
+      "upstream_alias_chain": [],
+      "png_sha256": "fffe054e3e2d2d8d9bd9cde8ee07f35db84cae45127ecdeb625d035e3d9ae055",
+      "png_bytes": 17002,
+      "rendered_size": [
+        256,
+        256
+      ],
+      "canvas": [
+        256,
+        256
+      ],
+      "embedded_pngs": [
+        [
+          49,
+          21,
+          453
+        ]
+      ],
+      "alpha_bounds": {
+        "1": [
+          35,
+          3,
+          221,
+          256
+        ],
+        "128": [
+          36,
+          4,
+          220,
+          245
+        ],
+        "255": [
+          47,
+          4,
+          203,
+          66
+        ]
+      },
+      "alpha_min": 0,
+      "alpha_max": 255
+    },
+    "mimetypes/application-octet-stream.png": {
+      "source_path": "src/mimetypes/scalable/application-octet-stream.svg",
+      "source_git_blob": "e190b6f05d094278fda2fa9aa8050315a23e0b8e",
+      "source_sha256": "9ebc7c5340115188c2dfe2f32ad17a05e1b6e7b546f3eeeed199c80fb2caef03",
+      "mapping_kind": "upstream",
+      "upstream_alias_chain": [],
+      "png_sha256": "181bf9fabca8c42ffccea389af28ef497afee35aa760c33cf7fa4fbe13526cfd",
+      "png_bytes": 8155,
+      "rendered_size": [
+        256,
+        256
+      ],
+      "canvas": [
+        256,
+        256
+      ],
+      "embedded_pngs": [],
+      "alpha_bounds": {
+        "1": [
+          25,
+          14,
+          231,
+          251
+        ],
+        "128": [
+          32,
+          16,
+          224,
+          240
+        ],
+        "255": [
+          32,
+          16,
+          224,
+          240
+        ]
+      },
+      "alpha_min": 0,
+      "alpha_max": 255
+    },
+    "mimetypes/text-x-generic.png": {
+      "source_path": "src/mimetypes/scalable/text-x-generic.svg",
+      "source_git_blob": "85b13109cb6cd031e782cfd50794cd5ed23653fa",
+      "source_sha256": "62a3dfbde3ae4646c40fe26fb61e10ccaf92e762baa92fc3bc01f78b9c3e5296",
+      "mapping_kind": "upstream",
+      "upstream_alias_chain": [],
+      "png_sha256": "edbddd365f839d6cfbd5e48f7710a22f5b3add80bbc29ab47e118b9a04862368",
+      "png_bytes": 3189,
+      "rendered_size": [
+        256,
+        256
+      ],
+      "canvas": [
+        256,
+        256
+      ],
+      "embedded_pngs": [],
+      "alpha_bounds": {
+        "1": [
+          25,
+          14,
+          231,
+          251
+        ],
+        "128": [
+          32,
+          16,
+          224,
+          240
+        ],
+        "255": [
+          32,
+          16,
+          224,
+          240
+        ]
+      },
+      "alpha_min": 0,
+      "alpha_max": 255
+    },
+    "mimetypes/text-x-script.png": {
+      "source_path": "src/mimetypes/scalable/text-x-script.svg",
+      "source_git_blob": "fa30179ee1cf28f2592dbe5f42024a3c8369f97a",
+      "source_sha256": "cf751d9d4179108413e769e2091a946899c64ebf2adb7a2eb4261fa578a89f17",
+      "mapping_kind": "upstream",
+      "upstream_alias_chain": [],
+      "png_sha256": "2440ab5e3896deb092788c375d92bd707d38381c9d5c3798fde3005c789ca55e",
+      "png_bytes": 3378,
+      "rendered_size": [
+        256,
+        256
+      ],
+      "canvas": [
+        256,
+        256
+      ],
+      "embedded_pngs": [],
+      "alpha_bounds": {
+        "1": [
+          25,
+          14,
+          231,
+          251
+        ],
+        "128": [
+          32,
+          16,
+          224,
+          240
+        ],
+        "255": [
+          32,
+          16,
+          224,
+          240
+        ]
+      },
+      "alpha_min": 0,
+      "alpha_max": 255
+    },
+    "mimetypes/image-x-generic.png": {
+      "source_path": "src/mimetypes/scalable/image-x-generic.svg",
+      "source_git_blob": "e144903bc31a2f21a7eac510104f956819afcaeb",
+      "source_sha256": "a5946e95aeca22c70ae61f880e9c0ce2fdf04d189ee73e7756177795e7e7afb5",
+      "mapping_kind": "upstream",
+      "upstream_alias_chain": [],
+      "png_sha256": "a98ba6bd4037ed4b8f0fba76196ab8996136f892142db338b8f920a7195a924c",
+      "png_bytes": 7615,
+      "rendered_size": [
+        256,
+        256
+      ],
+      "canvas": [
+        256,
+        256
+      ],
+      "embedded_pngs": [
+        [
+          47,
+          37,
+          949
+        ]
+      ],
+      "alpha_bounds": {
+        "1": [
+          9,
+          31,
+          247,
+          236
+        ],
+        "128": [
+          16,
+          32,
+          240,
+          224
+        ],
+        "255": [
+          16,
+          32,
+          240,
+          224
+        ]
+      },
+      "alpha_min": 0,
+      "alpha_max": 255
+    },
+    "mimetypes/application-pdf.png": {
+      "source_path": "src/mimetypes/scalable/application-pdf.svg",
+      "source_git_blob": "e15ca03f95fca7edf09b238fa0af02bb38044847",
+      "source_sha256": "84055d97deca41dcf6da4eb555c26dd31f66145121ab65fc471075c356d57464",
+      "mapping_kind": "upstream",
+      "upstream_alias_chain": [],
+      "png_sha256": "6c9819413d5c773fdb0d91417a31b6a1362861a5fab0c71abbca1d2ce92a7bb5",
+      "png_bytes": 8180,
+      "rendered_size": [
+        256,
+        256
+      ],
+      "canvas": [
+        256,
+        256
+      ],
+      "embedded_pngs": [],
+      "alpha_bounds": {
+        "1": [
+          25,
+          14,
+          231,
+          251
+        ],
+        "128": [
+          32,
+          16,
+          224,
+          240
+        ],
+        "255": [
+          33,
+          16,
+          223,
+          240
+        ]
+      },
+      "alpha_min": 0,
+      "alpha_max": 255
+    },
+    "mimetypes/application-x-archive.png": {
+      "source_path": "src/mimetypes/scalable/application-x-archive.svg",
+      "source_git_blob": "d8684807583adff1cbc73172a4aa55b47437b6f1",
+      "source_sha256": "72022fb5113f0dda8bd1ee5c572c2b7a3a27b265df6ba67c029ff4e0098bab8b",
+      "mapping_kind": "upstream",
+      "upstream_alias_chain": [],
+      "png_sha256": "ff2c8e1b130c7340c9770f785dcba3ba4410507f45fd716e89ac653482f8aead",
+      "png_bytes": 3483,
+      "rendered_size": [
+        256,
+        256
+      ],
+      "canvas": [
+        256,
+        256
+      ],
+      "embedded_pngs": [],
+      "alpha_bounds": {
+        "1": [
+          25,
+          14,
+          231,
+          251
+        ],
+        "128": [
+          32,
+          16,
+          224,
+          240
+        ],
+        "255": [
+          32,
+          16,
+          224,
+          240
+        ]
+      },
+      "alpha_min": 0,
+      "alpha_max": 255
+    },
+    "mimetypes/package-x-generic.png": {
+      "source_path": "src/mimetypes/scalable/package-x-generic.svg",
+      "source_git_blob": "dd92ce7ca4fac4154f3fe47c2a14b4c7303a48e1",
+      "source_sha256": "1d1e0e81574ece50862af117befb6c36938ff842d3a36aebf82e0173e2051cb9",
+      "mapping_kind": "upstream",
+      "upstream_alias_chain": [],
+      "png_sha256": "cbea0e2955c4af7380a44ad418ca216ab04433c36368c5db1d5a4d076c2d9333",
+      "png_bytes": 3490,
+      "rendered_size": [
+        256,
+        256
+      ],
+      "canvas": [
+        256,
+        256
+      ],
+      "embedded_pngs": [],
+      "alpha_bounds": {
+        "1": [
+          25,
+          14,
+          231,
+          251
+        ],
+        "128": [
+          32,
+          16,
+          224,
+          240
+        ],
+        "255": [
+          33,
+          16,
+          223,
+          240
+        ]
+      },
+      "alpha_min": 0,
+      "alpha_max": 255
+    },
+    "mimetypes/audio-x-generic.png": {
+      "source_path": "src/mimetypes/scalable/audio-x-generic.svg",
+      "source_git_blob": "b2ec4063214225b55866815e3dd5630ff8933825",
+      "source_sha256": "f50841eb5fb971c5fb63566b644ee633a5d3e2c97d43ef521c947c89d795e7ca",
+      "mapping_kind": "upstream",
+      "upstream_alias_chain": [],
+      "png_sha256": "5fd92e5dbd19316a9befedf5d79d0d9d8cace42133e24fd8531ba62a666bb8b5",
+      "png_bytes": 5157,
+      "rendered_size": [
+        256,
+        256
+      ],
+      "canvas": [
+        256,
+        256
+      ],
+      "embedded_pngs": [],
+      "alpha_bounds": {
+        "1": [
+          25,
+          14,
+          231,
+          251
+        ],
+        "128": [
+          32,
+          16,
+          224,
+          240
+        ],
+        "255": [
+          32,
+          16,
+          224,
+          240
+        ]
+      },
+      "alpha_min": 0,
+      "alpha_max": 255
+    },
+    "mimetypes/video-x-generic.png": {
+      "source_path": "src/mimetypes/scalable/video-x-generic.svg",
+      "source_git_blob": "f4e06dd771f0bbc37363841dd8320739370a3e8c",
+      "source_sha256": "a9e5185118ff11873f098a8929f3eb0e90cdf4407937a60d735c639616b84e19",
+      "mapping_kind": "upstream",
+      "upstream_alias_chain": [],
+      "png_sha256": "4329091582f3cd530b3faf4a98a2ae7fe901c83fbb61974a22c581956686b9c8",
+      "png_bytes": 5320,
+      "rendered_size": [
+        256,
+        256
+      ],
+      "canvas": [
+        256,
+        256
+      ],
+      "embedded_pngs": [],
+      "alpha_bounds": {
+        "1": [
+          9,
+          29,
+          247,
+          235
+        ],
+        "128": [
+          16,
+          32,
+          240,
+          224
+        ],
+        "255": [
+          16,
+          32,
+          240,
+          224
+        ]
+      },
+      "alpha_min": 0,
+      "alpha_max": 255
+    },
+    "mimetypes/x-office-document.png": {
+      "source_path": "src/mimetypes/scalable/x-office-document.svg",
+      "source_git_blob": "53f144716f95e1f1017676e1ecd5bd64de50d5fb",
+      "source_sha256": "a1975397738ea1553d393eb61d6bf4bd693c98354e9da1d921ff55e6c2dffb54",
+      "mapping_kind": "upstream",
+      "upstream_alias_chain": [],
+      "png_sha256": "e98b34557bec7bef1fe13b1a9e9dc8c1792750ec53e945e58f9dffc497c336ed",
+      "png_bytes": 3246,
+      "rendered_size": [
+        256,
+        256
+      ],
+      "canvas": [
+        256,
+        256
+      ],
+      "embedded_pngs": [],
+      "alpha_bounds": {
+        "1": [
+          25,
+          14,
+          231,
+          251
+        ],
+        "128": [
+          32,
+          16,
+          224,
+          240
+        ],
+        "255": [
+          32,
+          16,
+          224,
+          240
+        ]
+      },
+      "alpha_min": 0,
+      "alpha_max": 255
+    },
+    "mimetypes/x-office-spreadsheet.png": {
+      "source_path": "src/mimetypes/scalable/x-office-spreadsheet.svg",
+      "source_git_blob": "f989cf2d3daceaf053e325e7ccbebfa2e6aaa750",
+      "source_sha256": "a9c079614552f4c1a0cfb97a7dca1cadf2a5a9407cefccd17f332134469c486c",
+      "mapping_kind": "upstream",
+      "upstream_alias_chain": [],
+      "png_sha256": "e34ee9aa64e9dcf195db6c6ddfbd7f6f6d349fbf131182f9ae0c021bbebef802",
+      "png_bytes": 3358,
+      "rendered_size": [
+        256,
+        256
+      ],
+      "canvas": [
+        256,
+        256
+      ],
+      "embedded_pngs": [],
+      "alpha_bounds": {
+        "1": [
+          25,
+          14,
+          231,
+          251
+        ],
+        "128": [
+          32,
+          16,
+          224,
+          240
+        ],
+        "255": [
+          32,
+          16,
+          224,
+          240
+        ]
+      },
+      "alpha_min": 0,
+      "alpha_max": 255
+    },
+    "mimetypes/x-office-presentation.png": {
+      "source_path": "src/mimetypes/scalable/x-office-presentation.svg",
+      "source_git_blob": "7cdc674d9e4325e988c89fff523f358d45e50bea",
+      "source_sha256": "8101076cf7d33445314dc60c2193c1c20f29b7beaf347ba1ad73024d4a0d58e3",
+      "mapping_kind": "upstream",
+      "upstream_alias_chain": [],
+      "png_sha256": "997c9d56082b9a5e19235a22b60eac79ef3ee7a88ac6a827b0a92b4edfcc4dad",
+      "png_bytes": 3909,
+      "rendered_size": [
+        256,
+        256
+      ],
+      "canvas": [
+        256,
+        256
+      ],
+      "embedded_pngs": [],
+      "alpha_bounds": {
+        "1": [
+          25,
+          14,
+          231,
+          251
+        ],
+        "128": [
+          32,
+          16,
+          224,
+          240
+        ],
+        "255": [
+          32,
+          16,
+          224,
+          240
+        ]
+      },
+      "alpha_min": 0,
+      "alpha_max": 255
+    },
+    "mimetypes/application-x-executable.png": {
+      "source_path": "src/mimetypes/scalable/application-x-executable.svg",
+      "source_git_blob": "e41477bda044afcd1c358e542dc83ffe392136a3",
+      "source_sha256": "38dd5f07d7e178c8a81c45abe521508f5c74e9bfe4f1993a351dee63b8e52632",
+      "mapping_kind": "upstream",
+      "upstream_alias_chain": [],
+      "png_sha256": "4afeea968f65a2d2a3c126836d012fddc3b0d932d7560ed4decb4ef380bd1047",
+      "png_bytes": 8125,
+      "rendered_size": [
+        256,
+        256
+      ],
+      "canvas": [
+        256,
+        256
+      ],
+      "embedded_pngs": [],
+      "alpha_bounds": {
+        "1": [
+          25,
+          14,
+          231,
+          251
+        ],
+        "128": [
+          32,
+          16,
+          224,
+          240
+        ],
+        "255": [
+          32,
+          16,
+          224,
+          240
+        ]
+      },
+      "alpha_min": 0,
+      "alpha_max": 255
+    },
+    "mimetypes/application-x-desktop.png": {
+      "source_path": "src/mimetypes/scalable/application-x-theme.svg",
+      "source_git_blob": "d130c8ae8a7dc7ba307f2781e222050c643f4f09",
+      "source_sha256": "1f29a12616d7cf12f2bf3950ff82b27c6d9ef4782a423ba689d2d43e85738cb3",
+      "mapping_kind": "upstream-alias",
+      "upstream_alias_chain": [
+        "links/mimetypes/scalable/application-x-desktop.svg"
+      ],
+      "png_sha256": "d6ca84db0d3f75c1c74e493de0e73f58088470af90bf39f0b2a3910767857604",
+      "png_bytes": 4351,
+      "rendered_size": [
+        256,
+        256
+      ],
+      "canvas": [
+        256,
+        256
+      ],
+      "embedded_pngs": [],
+      "alpha_bounds": {
+        "1": [
+          25,
+          14,
+          231,
+          251
+        ],
+        "128": [
+          32,
+          16,
+          224,
+          240
+        ],
+        "255": [
+          33,
+          16,
+          223,
+          240
+        ]
+      },
+      "alpha_min": 0,
+      "alpha_max": 255
+    },
+    "mimetypes/font-x-generic.png": {
+      "source_path": "src/mimetypes/scalable/font-x-generic.svg",
+      "source_git_blob": "026c15638579c3820aaf3bab9225a076a28bd7bb",
+      "source_sha256": "862e53eabcfd97cb41afc1c518cf006c5763e5f22bfc9da559d51fa67d7c8250",
+      "mapping_kind": "upstream",
+      "upstream_alias_chain": [],
+      "png_sha256": "9707f80d853f4f5a5ddc5e48c6e39451b729f6d25a549db1286c4657016f23f7",
+      "png_bytes": 6392,
+      "rendered_size": [
+        256,
+        256
+      ],
+      "canvas": [
+        256,
+        256
+      ],
+      "embedded_pngs": [],
+      "alpha_bounds": {
+        "1": [
+          25,
+          14,
+          231,
+          251
+        ],
+        "128": [
+          32,
+          16,
+          224,
+          240
+        ],
+        "255": [
+          32,
+          16,
+          224,
+          240
+        ]
+      },
+      "alpha_min": 0,
+      "alpha_max": 255
+    },
+    "mimetypes/application-x-cd-image.png": {
+      "source_path": "src/mimetypes/scalable/application-x-cd-image.svg",
+      "source_git_blob": "6aab65b8dfe8ac25b265ab1330b292af7c9912d6",
+      "source_sha256": "67079d49cba73f4a5c90b077eb6a3302781f66a32a80f54515089b75b7c85b9f",
+      "mapping_kind": "upstream",
+      "upstream_alias_chain": [],
+      "png_sha256": "c9b50a9711de40c677905471247c3ab3f72683e7fdeba58a4e28ab9b9568c87f",
+      "png_bytes": 7050,
+      "rendered_size": [
+        256,
+        256
+      ],
+      "canvas": [
+        256,
+        256
+      ],
+      "embedded_pngs": [],
+      "alpha_bounds": {
+        "1": [
+          25,
+          14,
+          231,
+          251
+        ],
+        "128": [
+          32,
+          16,
+          224,
+          240
+        ],
+        "255": [
+          32,
+          16,
+          224,
+          240
+        ]
+      },
+      "alpha_min": 0,
+      "alpha_max": 255
+    }
+  },
+  "sources": {
+    "dark/user-trash-full.svg": {
+      "git_blob": "b102fa0fc920f5a67b54be4272327824f04345be",
+      "sha256": "d5eb911d1f48d86aa100bd4f3ab0c78f6880218ca0e598ade7759232000bd857",
+      "bytes": 23409,
+      "git_mode": "100644",
+      "local": "source/dark/user-trash-full.svg"
+    },
+    "dark/user-trash.svg": {
+      "git_blob": "57820d3004527f8cacf358e5cd1d77e8acd6fa52",
+      "sha256": "7d3344a9231952f2609c6f93f9a99bf136343cef8b27ddb7258fa50ac41103f6",
+      "bytes": 1310,
+      "git_mode": "100644",
+      "local": "source/dark/user-trash.svg"
+    },
+    "links/apps/scalable/notes.svg": {
+      "git_blob": "e7debc09820c6f202dacb9eac5fbb4c4cae5ca39",
+      "sha256": "5a9bd8d3e12ffa128b2558c172a1d08b8a7b05589c75d97a5793b008ca167067",
+      "bytes": 10,
+      "git_mode": "120000",
+      "local": "source/links/apps/scalable/notes.svg.link"
+    },
+    "links/apps/scalable/systemsettings.svg": {
+      "git_blob": "476ddabf2a42a65f9c6e94f8257c333ba956f7fe",
+      "sha256": "ee2285298fd781d658d5c64ec86b4c7b8aa51d243605ad9c0aa9ae30d38fb080",
+      "bytes": 22,
+      "git_mode": "120000",
+      "local": "source/links/apps/scalable/systemsettings.svg.link"
+    },
+    "links/mimetypes/scalable/application-x-desktop.svg": {
+      "git_blob": "9b59dbaf3458efabd5eba1c850f6d72948d5c1e9",
+      "sha256": "fe993fe760d8cde087d075346904e198e4e23c2b2b492bfd412c4ffa772a324c",
+      "bytes": 23,
+      "git_mode": "120000",
+      "local": "source/links/mimetypes/scalable/application-x-desktop.svg.link"
+    },
+    "links/places/scalable/folder-pictures.svg": {
+      "git_blob": "6d4bb4b0c5c4368c9505f113acf03d5f8e080a38",
+      "sha256": "af4e0207a0543c7ae558d02d25655cf356793a34dd06ac03a8f067ba8824383d",
+      "bytes": 17,
+      "git_mode": "120000",
+      "local": "source/links/places/scalable/folder-pictures.svg.link"
+    },
+    "src/apps/scalable/basket.svg": {
+      "git_blob": "7aaa1f4a8fdd2775c6c04f7ba4705d9425acb847",
+      "sha256": "da152df1e4ca0296b66109213272017bf6ae6530fe06170bd9269c525e7fe283",
+      "bytes": 8202,
+      "git_mode": "100644",
+      "local": "source/src/apps/scalable/basket.svg"
+    },
+    "src/apps/scalable/file-manager.svg": {
+      "git_blob": "44c42bb9d092bb2466016425eea68c58ff0086f8",
+      "sha256": "3118fafd1c345bf979f63e2837818aeef95626d99a0a042978e6e6f6f4afe773",
+      "bytes": 8924,
+      "git_mode": "100644",
+      "local": "source/src/apps/scalable/file-manager.svg"
+    },
+    "src/apps/scalable/preferences-system.svg": {
+      "git_blob": "b599d37ccdc5ea09cbf58f234becd090c344b766",
+      "sha256": "8c76f8f1da3c19542cdb4d4357dc7704a7c1edc419175c85bd7ed60c1c8d119b",
+      "bytes": 10773,
+      "git_mode": "100644",
+      "local": "source/src/apps/scalable/preferences-system.svg"
+    },
+    "src/apps/scalable/terminal.svg": {
+      "git_blob": "3af0b1400bed0910786dbf01fdea56b331377fb5",
+      "sha256": "0209ad29588c1c8ef254d4cd57d9914020ea20d28f53571360fdb015db9942ce",
+      "bytes": 7054,
+      "git_mode": "100644",
+      "local": "source/src/apps/scalable/terminal.svg"
+    },
+    "src/mimetypes/scalable/application-octet-stream.svg": {
+      "git_blob": "e190b6f05d094278fda2fa9aa8050315a23e0b8e",
+      "sha256": "9ebc7c5340115188c2dfe2f32ad17a05e1b6e7b546f3eeeed199c80fb2caef03",
+      "bytes": 3686,
+      "git_mode": "100644",
+      "local": "source/src/mimetypes/scalable/application-octet-stream.svg"
+    },
+    "src/mimetypes/scalable/application-pdf.svg": {
+      "git_blob": "e15ca03f95fca7edf09b238fa0af02bb38044847",
+      "sha256": "84055d97deca41dcf6da4eb555c26dd31f66145121ab65fc471075c356d57464",
+      "bytes": 2133,
+      "git_mode": "100644",
+      "local": "source/src/mimetypes/scalable/application-pdf.svg"
+    },
+    "src/mimetypes/scalable/application-x-archive.svg": {
+      "git_blob": "d8684807583adff1cbc73172a4aa55b47437b6f1",
+      "sha256": "72022fb5113f0dda8bd1ee5c572c2b7a3a27b265df6ba67c029ff4e0098bab8b",
+      "bytes": 1413,
+      "git_mode": "100644",
+      "local": "source/src/mimetypes/scalable/application-x-archive.svg"
+    },
+    "src/mimetypes/scalable/application-x-cd-image.svg": {
+      "git_blob": "6aab65b8dfe8ac25b265ab1330b292af7c9912d6",
+      "sha256": "67079d49cba73f4a5c90b077eb6a3302781f66a32a80f54515089b75b7c85b9f",
+      "bytes": 1739,
+      "git_mode": "100644",
+      "local": "source/src/mimetypes/scalable/application-x-cd-image.svg"
+    },
+    "src/mimetypes/scalable/application-x-executable.svg": {
+      "git_blob": "e41477bda044afcd1c358e542dc83ffe392136a3",
+      "sha256": "38dd5f07d7e178c8a81c45abe521508f5c74e9bfe4f1993a351dee63b8e52632",
+      "bytes": 6077,
+      "git_mode": "100644",
+      "local": "source/src/mimetypes/scalable/application-x-executable.svg"
+    },
+    "src/mimetypes/scalable/application-x-theme.svg": {
+      "git_blob": "d130c8ae8a7dc7ba307f2781e222050c643f4f09",
+      "sha256": "1f29a12616d7cf12f2bf3950ff82b27c6d9ef4782a423ba689d2d43e85738cb3",
+      "bytes": 1141,
+      "git_mode": "100644",
+      "local": "source/src/mimetypes/scalable/application-x-theme.svg"
+    },
+    "src/mimetypes/scalable/audio-x-generic.svg": {
+      "git_blob": "b2ec4063214225b55866815e3dd5630ff8933825",
+      "sha256": "f50841eb5fb971c5fb63566b644ee633a5d3e2c97d43ef521c947c89d795e7ca",
+      "bytes": 1648,
+      "git_mode": "100644",
+      "local": "source/src/mimetypes/scalable/audio-x-generic.svg"
+    },
+    "src/mimetypes/scalable/font-x-generic.svg": {
+      "git_blob": "026c15638579c3820aaf3bab9225a076a28bd7bb",
+      "sha256": "862e53eabcfd97cb41afc1c518cf006c5763e5f22bfc9da559d51fa67d7c8250",
+      "bytes": 1194,
+      "git_mode": "100644",
+      "local": "source/src/mimetypes/scalable/font-x-generic.svg"
+    },
+    "src/mimetypes/scalable/image-x-generic.svg": {
+      "git_blob": "e144903bc31a2f21a7eac510104f956819afcaeb",
+      "sha256": "a5946e95aeca22c70ae61f880e9c0ce2fdf04d189ee73e7756177795e7e7afb5",
+      "bytes": 2884,
+      "git_mode": "100644",
+      "local": "source/src/mimetypes/scalable/image-x-generic.svg"
+    },
+    "src/mimetypes/scalable/package-x-generic.svg": {
+      "git_blob": "dd92ce7ca4fac4154f3fe47c2a14b4c7303a48e1",
+      "sha256": "1d1e0e81574ece50862af117befb6c36938ff842d3a36aebf82e0173e2051cb9",
+      "bytes": 1142,
+      "git_mode": "100644",
+      "local": "source/src/mimetypes/scalable/package-x-generic.svg"
+    },
+    "src/mimetypes/scalable/text-x-generic.svg": {
+      "git_blob": "85b13109cb6cd031e782cfd50794cd5ed23653fa",
+      "sha256": "62a3dfbde3ae4646c40fe26fb61e10ccaf92e762baa92fc3bc01f78b9c3e5296",
+      "bytes": 1196,
+      "git_mode": "100644",
+      "local": "source/src/mimetypes/scalable/text-x-generic.svg"
+    },
+    "src/mimetypes/scalable/text-x-script.svg": {
+      "git_blob": "fa30179ee1cf28f2592dbe5f42024a3c8369f97a",
+      "sha256": "cf751d9d4179108413e769e2091a946899c64ebf2adb7a2eb4261fa578a89f17",
+      "bytes": 1581,
+      "git_mode": "100644",
+      "local": "source/src/mimetypes/scalable/text-x-script.svg"
+    },
+    "src/mimetypes/scalable/video-x-generic.svg": {
+      "git_blob": "f4e06dd771f0bbc37363841dd8320739370a3e8c",
+      "sha256": "a9e5185118ff11873f098a8929f3eb0e90cdf4407937a60d735c639616b84e19",
+      "bytes": 2258,
+      "git_mode": "100644",
+      "local": "source/src/mimetypes/scalable/video-x-generic.svg"
+    },
+    "src/mimetypes/scalable/x-office-document.svg": {
+      "git_blob": "53f144716f95e1f1017676e1ecd5bd64de50d5fb",
+      "sha256": "a1975397738ea1553d393eb61d6bf4bd693c98354e9da1d921ff55e6c2dffb54",
+      "bytes": 1104,
+      "git_mode": "100644",
+      "local": "source/src/mimetypes/scalable/x-office-document.svg"
+    },
+    "src/mimetypes/scalable/x-office-presentation.svg": {
+      "git_blob": "7cdc674d9e4325e988c89fff523f358d45e50bea",
+      "sha256": "8101076cf7d33445314dc60c2193c1c20f29b7beaf347ba1ad73024d4a0d58e3",
+      "bytes": 1214,
+      "git_mode": "100644",
+      "local": "source/src/mimetypes/scalable/x-office-presentation.svg"
+    },
+    "src/mimetypes/scalable/x-office-spreadsheet.svg": {
+      "git_blob": "f989cf2d3daceaf053e325e7ccbebfa2e6aaa750",
+      "sha256": "a9c079614552f4c1a0cfb97a7dca1cadf2a5a9407cefccd17f332134469c486c",
+      "bytes": 1207,
+      "git_mode": "100644",
+      "local": "source/src/mimetypes/scalable/x-office-spreadsheet.svg"
+    },
+    "src/places/scalable/folder-documents.svg": {
+      "git_blob": "cdea0b160a0155279c985b82f8e340e972ce30a0",
+      "sha256": "ce69db145b9c24095ca0cdf2c756a1160e649fecdf9d6d764ef91342d0a79052",
+      "bytes": 3277,
+      "git_mode": "100644",
+      "local": "source/src/places/scalable/folder-documents.svg"
+    },
+    "src/places/scalable/folder-download.svg": {
+      "git_blob": "1a70c8a63ce8af332e9a1dfb52759a68cda12d28",
+      "sha256": "98d9d5069c9f5683f5b0eabeb553aee14681f86bf97a1cae83a7673b57c8d434",
+      "bytes": 3392,
+      "git_mode": "100644",
+      "local": "source/src/places/scalable/folder-download.svg"
+    },
+    "src/places/scalable/folder-images.svg": {
+      "git_blob": "7982e6ab07ef5c6d466942d2315dabd1f518ee40",
+      "sha256": "0b4e6613a6683a17e0d73cd1d5daacd320460aa501d26ac5ec10bd36bf5b9cce",
+      "bytes": 3276,
+      "git_mode": "100644",
+      "local": "source/src/places/scalable/folder-images.svg"
+    },
+    "src/places/scalable/folder-music.svg": {
+      "git_blob": "dd17284cc749d77def2f7525a6bb76757d3c6079",
+      "sha256": "7e20d39942f83f0a4eb5c847945e9e6d988f1ab9866095648b95ab8e19ab1463",
+      "bytes": 3420,
+      "git_mode": "100644",
+      "local": "source/src/places/scalable/folder-music.svg"
+    },
+    "src/places/scalable/folder-public.svg": {
+      "git_blob": "83dbe10a00e0908c66a60fb9297da0c6ede7fa04",
+      "sha256": "915d75e8adb2a7078d1848a14fac804242b01d85dc1a43625a409415b8f73b49",
+      "bytes": 3723,
+      "git_mode": "100644",
+      "local": "source/src/places/scalable/folder-public.svg"
+    },
+    "src/places/scalable/folder-templates.svg": {
+      "git_blob": "d1ef73fe6d66a687c3c216b9cf160671df7869cf",
+      "sha256": "3d789a8c2274da7e1e7a1d958f5781cc2e5b49f43cfe06519cff6e5c24475ba0",
+      "bytes": 3587,
+      "git_mode": "100644",
+      "local": "source/src/places/scalable/folder-templates.svg"
+    },
+    "src/places/scalable/folder-videos.svg": {
+      "git_blob": "e67bd4221d981f5febc71154942647cb3817e979",
+      "sha256": "d317ab1e311f08d5ce8ba0f998e287185f9968d00f30670cbf0d6258eee4db39",
+      "bytes": 3649,
+      "git_mode": "100644",
+      "local": "source/src/places/scalable/folder-videos.svg"
+    },
+    "src/places/scalable/folder.svg": {
+      "git_blob": "1529f6b718d926cf271cccebcc0fd0387d05e447",
+      "sha256": "5850412e4ae15548654562764969758fa03c31752fffcb3561af9c605d182fc0",
+      "bytes": 2825,
+      "git_mode": "100644",
+      "local": "source/src/places/scalable/folder.svg"
+    },
+    "src/places/scalable/user-desktop.svg": {
+      "git_blob": "70b3158c5a0777ff7fb6e1e516b1d6d39b58bb1d",
+      "sha256": "c3bd5b09d7da08e1724ab3eed0b4099c49b92faf86e7b006875e5d4a81c15162",
+      "bytes": 3306,
+      "git_mode": "100644",
+      "local": "source/src/places/scalable/user-desktop.svg"
+    },
+    "src/places/scalable/user-home.svg": {
+      "git_blob": "ba93b9efd9e6c5a7dea4052283862a996383acd7",
+      "sha256": "9f48d4ade5ef345b0594704f29689132375d6b90fd2f70f2049cd58c77f813ac",
+      "bytes": 3367,
+      "git_mode": "100644",
+      "local": "source/src/places/scalable/user-home.svg"
+    },
+    "src/places/scalable/user-trash-full.svg": {
+      "git_blob": "52940d77c416753ff4a6f122ae998438749afa41",
+      "sha256": "17d06808b471fc48923db8ac16e662cc908e0b94b250b844c3fa1b693de20979",
+      "bytes": 23295,
+      "git_mode": "100644",
+      "local": "source/src/places/scalable/user-trash-full.svg"
+    },
+    "src/places/scalable/user-trash.svg": {
+      "git_blob": "ac74e61fbc487596e9ce6f4175ec3c509b2d66b3",
+      "sha256": "1e09d5b16b739c69b7a17086aed0d44081e70dfd68dfa13da041a00bdd3424ed",
+      "bytes": 1623,
+      "git_mode": "100644",
+      "local": "source/src/places/scalable/user-trash.svg"
+    }
+  }
+}

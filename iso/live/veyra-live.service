@@ -1,0 +1,33 @@
+[Unit]
+Description=Veyra Live desktop (installer rehearsal only)
+Requires=veyra-seatd.service
+After=veyra-seatd.service systemd-user-sessions.service systemd-udev-settle.service
+Wants=systemd-udev-settle.service
+Conflicts=getty@tty1.service
+
+[Service]
+Type=simple
+User=veyra
+Group=veyra
+WorkingDirectory=/home/veyra
+RuntimeDirectory=veyra-live
+RuntimeDirectoryMode=0700
+Environment=HOME=/home/veyra
+Environment=USER=veyra
+Environment=LOGNAME=veyra
+Environment=LANG=en_US.UTF-8
+Environment=XDG_RUNTIME_DIR=/run/veyra-live
+Environment=XDG_SESSION_TYPE=tty
+TTYPath=/dev/tty1
+StandardInput=tty-force
+StandardOutput=journal+console
+StandardError=journal+console
+TTYReset=yes
+TTYVHangup=yes
+TTYVTDisallocate=no
+ExecStart=/usr/local/bin/veyra-live-session
+Restart=no
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

@@ -43,7 +43,7 @@ def tree(src,dst=None):
             a=Path(root)/f
             if a.is_file():
                 copy(a, Path(dst or src)/a.relative_to(src))
-for exe in ('bash','mount','mkdir','chmod','chown','setsid','setpriv','chvt','udevadm','modprobe','sleep','cat','seatd','ls','readlink','env','true','touch','ln','reboot'):
+for exe in ('bash','mount','mkdir','chmod','chown','setsid','setpriv','chvt','udevadm','modprobe','sleep','cat','seatd','ls','cp','find','readlink','env','true','touch','ln','reboot'):
     copy('/usr/bin/'+exe,scan=True)
 copy('/usr/lib/systemd/systemd-udevd',scan=True)
 for name in ('veyra-compositor','veyra-installer','veyra-files','veyra-settings','veyra-monitor','veyra-notes'):
@@ -61,6 +61,7 @@ tree('/usr/share/X11/xkb','/usr/share/X11/xkb')
 tree('/usr/share/X11/locale')
 tree('/usr/share/xkeyboard-config-2')
 tree('/usr/share/libinput')
+tree(repo/'crates/veyra-ui/assets/colloid-core','/opt/veyra/colloid-core')
 tree('/usr/lib/udev/rules.d')
 # Public udev hardware metadata; no host /etc, homes, login or disk data.
 for f in ('/usr/lib/udev/hwdb.bin','/usr/lib/udev/ata_id','/usr/lib/udev/input_id'):
@@ -92,6 +93,10 @@ udevadm trigger --action=add
 udevadm settle --timeout=15
 ls -l /dev/dri /dev/input
 cat /sys/class/tty/tty0/active
+mkdir -p /home/veyra/.local/share/veyra/colloid-core
+cp -R /opt/veyra/colloid-core/. /home/veyra/.local/share/veyra/colloid-core
+find /home/veyra/.local/share/veyra/colloid-core -type d -exec chmod 700 {} +
+find /home/veyra/.local/share/veyra/colloid-core -type f -exec chmod 600 {} +
 chown -R 1000:1000 /home/veyra /run/user/1000
 chmod 700 /run/user/1000
 chmod 1777 /tmp
@@ -100,7 +105,7 @@ sleep 1
 ls -l /run/seatd.sock
 chvt 1
 echo VEYRA_VM_START
-setsid --ctty setpriv --reuid=1000 --regid=1000 --clear-groups env HOME=/home/veyra USER=veyra LOGNAME=veyra XDG_RUNTIME_DIR=/run/user/1000 XDG_SESSION_TYPE=tty LIBSEAT_BACKEND=seatd LIBGL_ALWAYS_SOFTWARE=1 MESA_LOADER_DRIVER_OVERRIDE=kms_swrast VEYRA_EXPERIMENTAL_DRM=1 VEYRA_NATIVE_TRACE=1 VEYRA_DESKTOP_TRACE=1 VEYRA_INSTALLER_TRACE=1 VEYRA_SYSTEM_CONTROLS=readonly VEYRA_REDUCE_MOTION=1 /opt/veyra/veyra-compositor --native-desktop --open-installer </dev/tty1
+setsid --ctty setpriv --reuid=1000 --regid=1000 --clear-groups env HOME=/home/veyra USER=veyra LOGNAME=veyra XDG_RUNTIME_DIR=/run/user/1000 XDG_SESSION_TYPE=tty LIBSEAT_BACKEND=seatd LIBGL_ALWAYS_SOFTWARE=1 MESA_LOADER_DRIVER_OVERRIDE=kms_swrast VEYRA_COLLOID_ICON_THEME=/home/veyra/.local/share/veyra/colloid-core VEYRA_EXPERIMENTAL_DRM=1 VEYRA_NATIVE_TRACE=1 VEYRA_DESKTOP_TRACE=1 VEYRA_INSTALLER_TRACE=1 VEYRA_SYSTEM_CONTROLS=readonly VEYRA_REDUCE_MOTION=1 /opt/veyra/veyra-compositor --native-desktop --open-installer </dev/tty1
 echo VEYRA_VM_EXIT=$?
 while true; do sleep 60; done
 ''')

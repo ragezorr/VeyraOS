@@ -18,8 +18,8 @@ use smithay::{
         input::InputEvent,
         libinput::{LibinputInputBackend, LibinputSessionInterface},
         renderer::{
-            Bind,
-            gles::{GlesRenderer, GlesTarget},
+            Bind, Frame, Offscreen, Renderer,
+            gles::{GlesRenderer, GlesTarget, GlesTexture},
         },
         session::{Event as SessionEvent, Session, libseat::LibSeatSession},
     },
@@ -51,6 +51,10 @@ pub(crate) struct NativeOutput {
     surface: Option<Surface>,
     buffer: Option<Dmabuf>,
     renderer: GlesRenderer,
+    // The shared glass materials require the original bottom-left scene
+    // orientation. A separate scanout pass converts that scene into KMS
+    // orientation without modifying any Dock geometry or optical parameters.
+    scene: GlesTexture,
     device: Rc<RefCell<DrmDevice>>,
     session: LibSeatSession,
     size: Size<i32, Physical>,
@@ -218,7 +222,11 @@ impl DisplayBackend for NativeOutput {
         // and allocator. No host EGL window or X11 connection is created.
         let display = unsafe { EGLDisplay::new(gbm.clone())? };
         let context = EGLContext::new(&display)?;
-        let renderer = unsafe { GlesRenderer::new(context)? };
+        let mut renderer = unsafe { GlesRenderer::new(context)? };
+        let scene: GlesTexture = renderer.create_buffer(
+            Fourcc::Abgr8888,
+            (i32::from(mode.size().0), i32::from(mode.size().1)).into(),
+        )?;
         let formats = <GlesRenderer as Bind<Dmabuf>>::supported_formats(&renderer)
             .ok_or("No EGL dmabuf rendering formats")?;
         let allocator = GbmAllocator::new(gbm, GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT);
@@ -271,6 +279,7 @@ impl DisplayBackend for NativeOutput {
             surface: Some(surface),
             buffer: None,
             renderer,
+            scene,
             device,
             session,
             size,
@@ -290,7 +299,7 @@ impl DisplayBackend for NativeOutput {
         true
     }
     fn transform(&self) -> Transform {
-        Transform::Normal
+        Transform::Flipped180
     }
     fn bind(&mut self) -> Result<(&mut GlesRenderer, GlesTarget<'_>), Box<dyn Error>> {
         if !self.session.is_active() {
@@ -302,7 +311,7 @@ impl DisplayBackend for NativeOutput {
             .ok_or("Missing DRM surface")?
             .next_buffer()?;
         self.buffer = Some(buffer);
-        let target = self.renderer.bind(self.buffer.as_mut().unwrap())?;
+        let target = self.renderer.bind(&mut self.scene)?;
         Ok((&mut self.renderer, target))
     }
     fn age_source(&self) -> AgeSource {
@@ -316,8 +325,30 @@ impl DisplayBackend for NativeOutput {
             return Err("Native seat inactive".into());
         }
         let surface = self.surface.as_mut().ok_or("Missing DRM surface")?;
-        // Renderer has already waited on its GPU sync point. Only one frame
-        // is in flight. Retire it exclusively on the matching CRTC page flip.
+        // The same oriented RGBA scene as Winit supports the existing live
+        // optical sampling. Draw the complete vertically flipped scene into
+        // the GBM scanout target using the GPU, never mapping host pixels.
+        {
+            let buffer = self.buffer.as_mut().ok_or("Missing scanout buffer")?;
+            let mut target = self.renderer.bind(buffer)?;
+            let mut frame = self
+                .renderer
+                .render(&mut target, self.size, Transform::Normal)?;
+            let dst = Rectangle::from_size(self.size);
+            let src = Rectangle::from_size((f64::from(self.size.w), f64::from(self.size.h)).into());
+            Frame::render_texture_from_to(
+                &mut frame,
+                &self.scene,
+                src,
+                dst,
+                &[dst],
+                &[],
+                Transform::Flipped180,
+                1.0,
+            )?;
+            frame.finish()?.wait()?;
+        }
+        // Only one frame in flight. Retire it exclusively on the matching CRTC page flip.
         surface.queue_buffer(None, None, ())?;
         let crtc = surface.crtc();
         let deadline = Instant::now() + Duration::from_millis(250);

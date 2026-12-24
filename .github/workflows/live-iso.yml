@@ -1,0 +1,54 @@
+name: VeyraOS Live ISO (development)
+on:
+  push:
+    branches: [iso-preview]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  live-iso:
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:base-devel
+      options: --privileged --tmpfs /tmp:rw,exec,nosuid,nodev,mode=1777,size=2g
+    timeout-minutes: 60
+    env:
+      RUST_VERSION: '1.100.1'
+    steps:
+      - name: Install official Arch build tools in isolated container
+        run: |
+          pacman -Syu --noconfirm --needed git rustup libxkbcommon dbus openssl systemd mesa libglvnd seatd libinput libdrm python util-linux dosfstools e2fsprogs archiso
+          useradd --create-home --user-group builder
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Build native mode and run tests
+        shell: bash
+        run: |
+          chown -R builder:builder "$GITHUB_WORKSPACE"
+          runuser -u builder -- env HOME=/home/builder CARGO_HOME=/home/builder/.cargo RUSTUP_HOME=/home/builder/.rustup CARGO_PROFILE_RELEASE_STRIP=symbols bash -c '
+            set -e
+            cd "$1"
+            rustup toolchain install "$2" --profile minimal
+            cargo +"$2" test --workspace --locked --features veyra-compositor/native-drm -- --test-threads=1
+            python -m unittest discover -s tests -p test_colloid_core.py
+            cargo +"$2" build --workspace --release --locked --features veyra-compositor/native-drm
+          ' _ "$GITHUB_WORKSPACE" "$RUST_VERSION"
+      - name: Build Archiso Live development image
+        shell: bash
+        env:
+          VEYRA_ISOLATED_ISO_BUILDER: '1'
+        run: bash scripts/build-live-iso.sh --bins target/release --out target/archiso-ci
+      - name: Validate UEFI and checksums
+        shell: bash
+        run: |
+          cd target/archiso-ci/dist
+          sha256sum --check SHA256SUMS
+          for iso in ./*.iso; do xorriso -indev "$iso" -report_el_torito plain -report_system_area plain; done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: veyraos-live-development-iso
+          path: target/archiso-ci/dist/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3

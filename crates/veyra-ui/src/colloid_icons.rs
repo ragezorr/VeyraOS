@@ -703,6 +703,39 @@ mod tests {
         }
     }
     #[test]
+    fn bundled_core_pack_is_decodable_with_private_runtime_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/colloid-core");
+        let root = temp.path().join("core");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for family in ["apps", "places", "places-dark", "mimetypes"] {
+            let dir = root.join(family);
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            for f in std::fs::read_dir(src.join(family)).unwrap() {
+                let f=f.unwrap();
+                let dst=dir.join(f.file_name());
+                std::fs::copy(f.path(),&dst).unwrap();
+                std::fs::set_permissions(dst,std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+        }
+        let pack=Pack::open_in(&root).unwrap();
+        for (category, keys) in [
+            (Category::Apps, &["file-manager","notes","terminal","systemsettings"][..]),
+            (Category::Places, PLACES_KEYS),
+            (Category::Mimetypes, MIME_KEYS),
+        ] {
+            for key in keys {
+                assert!(pack.icon(category,key,false).is_some(),"Missing approved core asset {key}");
+            }
+        }
+        assert!(pack.icon(Category::Places,"trash",true).is_some());
+        assert!(pack.icon(Category::Places,"trash-full",true).is_some());
+        assert!(pack.icon(Category::Apps,"firefox",false).is_none());
+    }
+    #[test]
     #[ignore = "explicit opted-in private pack validation"]
     fn probe_explicit_colloid_pack() {
         let root = std::env::var_os(DIR_ENV).expect("explicit private pack");

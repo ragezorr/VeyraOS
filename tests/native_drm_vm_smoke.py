@@ -4,7 +4,7 @@
 No physical disks, GPU passthrough, network, or host input is used.
 The fixture is deliberately not an installable ISO.
 """
-import argparse, json, socket, subprocess, tempfile, time
+import argparse, json, shutil, socket, subprocess, tempfile, time
 from pathlib import Path
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -13,7 +13,10 @@ def run(args):
     out=args.out.resolve()
     if not out.is_relative_to((ROOT/"target").resolve()) or out==(ROOT/"target").resolve():
         raise SystemExit("Use a fresh output directory inside target/")
-    if not args.kernel.is_file() or not args.initrd.is_file():
+    if args.iso:
+        if args.kernel or args.initrd or not all(p and p.is_file() for p in (args.iso,args.ovmf_code,args.ovmf_vars)):
+            raise SystemExit("ISO boot requires ISO + read-only OVMF code and OVMF vars template")
+    elif not all(p and p.is_file() for p in (args.kernel,args.initrd)):
         raise SystemExit("Missing guest kernel or initramfs")
     out.mkdir(parents=True,exist_ok=False)
     log=out/"serial.log"
@@ -25,9 +28,16 @@ def run(args):
         command+=["-machine","q35,accel=tcg","-cpu","max","-smp","2","-m",str(args.memory),
                   "-no-reboot","-nodefaults","-display","none","-nic","none",
                   "-device","virtio-vga","-device","virtio-keyboard-pci","-device","virtio-mouse-pci",
-                  "-kernel",str(args.kernel),"-initrd",str(args.initrd),
-                  "-append","console=ttyS0 console=tty1 rdinit=/init loglevel=4",
                   "-serial","file:"+str(log),"-qmp","unix:"+str(path)+",server=on,wait=off"]
+        if args.iso:
+            vars_file=out/"OVMF_VARS.private.fd"
+            shutil.copyfile(args.ovmf_vars,vars_file)
+            command+=["-drive","if=pflash,format=raw,readonly=on,file="+str(args.ovmf_code),
+                      "-drive","if=pflash,format=raw,file="+str(vars_file),
+                      "-cdrom",str(args.iso),"-boot","order=d"]
+        else:
+            command+=["-kernel",str(args.kernel),"-initrd",str(args.initrd),
+                      "-append","console=ttyS0 console=tty1 rdinit=/init loglevel=4"]
         proc=subprocess.Popen(command,stdout=qlog,stderr=qlog,stdin=subprocess.DEVNULL)
         def read_log():
             return log.read_text(errors="replace") if log.exists() else ""
@@ -70,7 +80,7 @@ def run(args):
                     assert len(set(pixels))>10
                     return dim,pixels
                 qmp("qmp_capabilities")
-                wait(lambda t:flip_after(t,"installer step=Splash"),"DRM scanout of installer splash",180)
+                wait(lambda t:flip_after(t,"installer step=Splash"),"DRM scanout of installer splash",300 if args.iso else 180)
                 time.sleep(.3)
                 dim,splash=capture("01-splash")
                 qmp("send-key",{"keys":[{"type":"qcode","data":"ret"}],"hold-time":100})
@@ -87,8 +97,11 @@ def run(args):
                 assert dim3==dim and pointer!=welcome
                 flips=[line for line in t.splitlines() if "native DRM frame presented" in line]
                 assert len(flips)>=3
+                if args.require_glass:
+                    assert "dock glass gpu active" in t and "Dock glass unavailable during composition" not in t
                 record={"resolution":dim,"flip_count":len(flips),"keyboard_welcome":True,
-                        "relative_mouse_changed_pixels":True,"no_disks":True,"no_network":True}
+                        "relative_mouse_changed_pixels":True,"no_disks":True,"no_network":True,
+                        "uefi_iso_boot":bool(args.iso),"dock_glass_active":"dock glass gpu active" in t}
                 (out/"acceptance.json").write_text(json.dumps(record,indent=2))
                 print(json.dumps(record))
                 # Quit only our exact child, never a different VM.
@@ -101,8 +114,12 @@ def run(args):
 
 if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--kernel",type=Path,required=True)
-    p.add_argument("--initrd",type=Path,required=True)
+    p.add_argument("--kernel",type=Path)
+    p.add_argument("--initrd",type=Path)
+    p.add_argument("--iso",type=Path)
+    p.add_argument("--ovmf-code",type=Path)
+    p.add_argument("--ovmf-vars",type=Path)
+    p.add_argument("--require-glass",action="store_true")
     p.add_argument("--out",type=Path,required=True)
     p.add_argument("--qemu",type=Path,default=Path("/usr/bin/qemu-system-x86_64"))
     p.add_argument("--firmware",type=Path)

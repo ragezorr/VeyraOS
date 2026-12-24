@@ -1,0 +1,13 @@
+[Unit]
+Description=Veyra Live seat manager
+After=systemd-udev-trigger.service
+Before=veyra-live.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/seatd -g veyra
+Restart=no
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
