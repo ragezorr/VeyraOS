@@ -173,11 +173,19 @@ def run(args):
                         for key in ["tab","spc","tab","tab"]:
                             key_and_flip(key)
                         enter_step("Installing")
-                        t=wait(lambda t:"VEYRA_OFFLINE_INSTALL=complete" in t or
-                               "VEYRA_OFFLINE_INSTALL_ERROR=" in t,"Real offline installation",900)
-                        if "VEYRA_OFFLINE_INSTALL_ERROR=" in t:
+                        # The root service logs to journald, NOT serial.
+                        # The real GUI receives DONE only after worker unmount
+                        # and fsck; its non-fixture receipt is on serial.
+                        receipt = ("installer verified: Receipt { gpt: true, efi: true, ext4: true, "
+                                   "fixture: false, logical_bytes: 25769803776, allocated_bytes: 0 }")
+                        t=wait(lambda t:receipt in t or "installer step=Failed" in t
+                               or "installer error:" in t,"Real offline installation receipt",900)
+                        if receipt not in t:
                             raise RuntimeError(t[-7000:])
-                        t=wait(lambda t:flip_after(t,"installer step=Done"),"Verified wizard success",90)
+                        for phase in ("Partition","Filesystems","Fixture","Verify"):
+                            assert "installer phase="+phase in t, phase
+                        t=wait(lambda t:receipt in t and flip_after(t,"installer step=Done"),
+                               "Verified wizard success after actual receipt",90)
                         capture("08-installed")
                     (out/"cursor-acceptance.json").write_text(json.dumps({"arrow":True,"diagonal_resize":True,
                        "wayland_named_text":True,"raw_disks":False},indent=2))
@@ -195,7 +203,7 @@ def run(args):
                 if args.install_qa:
                     proc.wait(timeout=30)
                     assert sha(witness)==witness_before
-                    record.update({"offline_gui_install":True,"usb_boot":True,"witness_unchanged":True,
+                    record.update({"offline_gui_install":True,"worker_verified_receipt":True,"usb_boot":True,"witness_unchanged":True,
                                    "witness_sha256":witness_before,"physical_disks":False})
                     (out/"acceptance.json").write_text(json.dumps(record,indent=2))
         finally:

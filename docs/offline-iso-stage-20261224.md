@@ -35,3 +35,17 @@ the installed disk without ISO, and actual native graphics. Regular files
 only on the host. No physical disk tested. The password path needs its own
 acceptance before advertising it as verified. This is a development artifact,
 not a physical-install release until those tests are reviewed.
+
+## 14:46 UTC diagnostic of install.1
+
+Run 51602332135 actually reached a non-fixture receipt with GPT, EFI
+and ext4 true, 24 GiB and GUI Done at guest 313.5 s. The test had
+incorrectly waited for the worker's print on serial while the worker
+service logs to journald. Corrected the test to require the authentic
+GUI worker receipt (fixture=false), all phases, and a displayed Done
+frame, then verify an unchanged witness and make two independent boots.
+No weakening of disk safety. To avoid downloading/rebuilding gigabytes
+unnecessarily, the iso-verify workflow tests the exact already-created
+install.2 artifact (run 51604608170, source c3f1283, locked artifact
+digest), not install.1. It verifies ISO/package SHA and runs the
+terminal QA on the installed disk. Hardware remains untested.

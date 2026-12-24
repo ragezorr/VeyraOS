@@ -1,0 +1,72 @@
+name: Verify exact VeyraOS install.2 ISO
+on:
+  push:
+    branches: [iso-verify]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  boot-exact:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Verify source artifact identity
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api repos/ragezorr/VeyraOS/actions/runs/51604608170 --jq .head_sha | grep -Fx c3f128343dd96fe538ddf1c06d649d141bc45a3d
+          gh api repos/ragezorr/VeyraOS/actions/runs/51604608170/artifacts --jq '.artifacts[] | select(.name=="veyraos-live-development-iso" and .expired==false) | .digest' | grep -Fx sha256:337bb555c633831e08b34fc1a15a2f79fd1ba523c859649853369d698b5874b2
+      - name: Install isolated VM tooling
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf ffmpeg fdisk
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: veyraos-live-development-iso
+          path: target/ci-live-artifact
+          run-id: 51604608170
+          repository: ragezorr/VeyraOS
+          github-token: ${{ github.token }}
+      - name: Check exact ISO and installed package list
+        shell: bash
+        run: |
+          cd target/ci-live-artifact
+          sha256sum --check SHA256SUMS
+          test -f veyraos-live-0.1.0-install.2-x86_64.iso
+          grep -E '^(base |linux |linux-firmware |foot |foot-terminfo |ttf-dejavu |bash |systemd |networkmanager |wpa_supplicant |pipewire |wireplumber |mesa |vulkan-intel |vulkan-radeon |sudo )' installed-package-versions.txt
+          wc -l installed-package-versions.txt
+      - name: Full offline wizard from actual hybrid USB ISO
+        shell: bash
+        run: |
+          python tests/native_drm_vm_smoke.py --iso target/ci-live-artifact/veyraos-live-0.1.0-install.2-x86_64.iso --ovmf-code /usr/share/OVMF/OVMF_CODE_4M.fd --ovmf-vars /usr/share/OVMF/OVMF_VARS_4M.fd --out target/ci-real-install --memory 4096 --require-glass --cursor-qa --install-qa
+          qemu-img check target/ci-real-install/new-target.qcow2
+          ffmpeg -hide_banner -loglevel error -i target/ci-real-install/08-installed.ppm target/ci-real-install/installed.png
+      - name: Boot same disk twice without USB and run actual terminal
+        shell: bash
+        run: |
+          python tests/installed_disk_vm_smoke.py --image target/ci-real-install/new-target.qcow2 --ovmf-code /usr/share/OVMF/OVMF_CODE_4M.fd --ovmf-vars /usr/share/OVMF/OVMF_VARS_4M.fd --out target/ci-real-install-boot --memory 3000 --terminal-qa
+          ffmpeg -hide_banner -loglevel error -i target/ci-real-install-boot/02-installed-reboot.ppm target/ci-real-install-boot/reboot.png
+          ffmpeg -hide_banner -loglevel error -i target/ci-real-install-boot/04-terminal-command.ppm target/ci-real-install-boot/terminal.png
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: veyra-install2-acceptance
+          path: |
+            target/ci-live-artifact/SHA256SUMS
+            target/ci-live-artifact/installed-package-versions.txt
+            target/ci-real-install/acceptance.json
+            target/ci-real-install/cursor-acceptance.json
+            target/ci-real-install/serial.log
+            target/ci-real-install/qemu.log
+            target/ci-real-install/installed.png
+            target/ci-real-install-boot/acceptance.json
+            target/ci-real-install-boot/terminal-acceptance.json
+            target/ci-real-install-boot/serial.log
+            target/ci-real-install-boot/qemu.log
+            target/ci-real-install-boot/reboot.png
+            target/ci-real-install-boot/terminal.png
+          retention-days: 3
+          if-no-files-found: warn
