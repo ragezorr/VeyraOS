@@ -41,9 +41,9 @@ def terminal_qa(qmp, read, wait, capture, out, dims):
     capture("04-terminal-command")
     assert (out/"04-terminal-command.ppm").read_bytes()!=before
     mark=len(read())
-    type_text("exit",2)
-    key("ret",2)
+    # EOF at an empty prompt closes Bash without a multi-key typing race.
+    qmp("send-key",{"keys":[{"type":"qcode","data":"ctrl"},{"type":"qcode","data":"d"}],"hold-time":100})
     wait(lambda t:"dock external unmapped id=foot" in t[mark:] or
           "client surface unmapped" in t[mark:],"Real shell exit closed terminal",90)
     return {"spotlight":True,"dock_mapped":True,"shell_exit_unmapped":True,
-            "commands_typed":["id","exit"],"physical_disks":False}
+            "commands_typed":["id","Ctrl+D"],"physical_disks":False}
