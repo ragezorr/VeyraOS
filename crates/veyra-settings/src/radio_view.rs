@@ -24,12 +24,15 @@ pub(crate) struct RadioDialogView {
     pub confirm_label: Option<&'static str>,
     pub cancel_label: &'static str,
     pub can_submit: bool,
+    pub remember:Option<bool>,
+    pub remember_focused:bool,
 }
 
 struct DialogLayout {
     card: Box2,
     field: Option<Box2>,
     code: Option<Box2>,
+    remember:Option<Box2>,
     submit: Option<Box2>,
     cancel: Box2,
     message_bottom: f32,
@@ -40,7 +43,7 @@ impl DialogLayout {
         // stacked primary and Cancel. Input/challenge extends that material.
         let w = w as f32;
         let h = h as f32;
-        let width = (if dialog.field.is_some() || dialog.code.is_some() {
+        let width = (if dialog.field.is_some() || dialog.code.is_some() || dialog.remember.is_some() {
             300_f32
         } else {
             265_f32
@@ -48,7 +51,8 @@ impl DialogLayout {
         .min((w - 20.).max(120.));
         let height = (216_f32
             + if dialog.field.is_some() { 44. } else { 0. }
-            + if dialog.code.is_some() { 34. } else { 0. })
+            + if dialog.code.is_some() { 34. } else { 0. }
+            + if dialog.remember.is_some() { 29. } else {0.})
         .min((h - 14.).max(120.));
         let card = Box2::at((w - width) / 2., (h - height) / 2., width, height);
         // Released 27.2.1 alert: 17px inset, 28px pill buttons,
@@ -60,6 +64,11 @@ impl DialogLayout {
             .confirm_label
             .map(|_| Box2::at(button_x, cancel.y - 34., button_w, 28.));
         let mut bottom = submit.map_or(cancel.y, |b| b.y) - 12.;
+        let remember=dialog.remember.map(|_| {
+            let r=Box2::at(button_x,bottom-22.,button_w,22.);
+            bottom=r.y-7.;
+            r
+        });
         let field = dialog.field.as_ref().map(|_| {
             let b = Box2::at(button_x, bottom - 29., button_w, 29.);
             bottom = b.y - 20.;
@@ -74,6 +83,7 @@ impl DialogLayout {
             card,
             field,
             code,
+            remember,
             submit,
             cancel,
             message_bottom: bottom,
@@ -92,6 +102,7 @@ pub(crate) fn bounds(w: u32, h: u32, dialog: &RadioDialogView) -> Vec<(Hit, Box2
     if let Some(b) = l.field {
         result.push((Hit::RadioSecretField, b));
     }
+    if let Some(b)=l.remember {result.push((Hit::RadioRemember,b));}
     result
 }
 pub(crate) fn hit(w: u32, h: u32, dialog: &RadioDialogView, p: (f64, f64)) -> Option<Hit> {
@@ -298,6 +309,14 @@ pub(crate) fn draw(
             );
         }
     }
+    if let (Some(selected),Some(b))=(dialog.remember,l.remember){
+        let control=Box2::at(b.x+2.,b.y+4.,14.,14.);
+        if dialog.remember_focused {p.fill(control.inset(-2.),5.,palette.accent);}
+        p.fill(control,4.,if selected {palette.accent}else{palette.rule});
+        if selected {p.center("✓",control.x+7.,control.y+11.,12.,true,rgb(0xffffff));}
+        else {p.fill(control.inset(1.),3.,palette.card);}
+        p.text("Запомнить сеть",b.x+23.,b.y+15.,12.5,false,palette.ink);
+    }
     if let (Some(label), Some(b)) = (dialog.confirm_label, l.submit) {
         let fill = if !dialog.can_submit {
             theme_color(dark, 0xacc7ea, 0x475c78)
@@ -355,7 +374,7 @@ mod tests {
             code: None,
             confirm_label: Some("Подключить"),
             cancel_label: "Отмена",
-            can_submit: true,
+            can_submit: true, remember:None,remember_focused:false,
         };
         for (w, h) in [(764, 590), (390, 670), (320, 420)] {
             let l = DialogLayout::new(w, h, &dialog);
@@ -385,7 +404,7 @@ mod tests {
             code: None,
             confirm_label: Some("Подключить"),
             cancel_label: "Отмена",
-            can_submit: false,
+            can_submit: false, remember:None,remember_focused:false,
         };
         for (w, h) in [(764, 590), (380, 300)] {
             let b = bounds(w, h, &dialog);

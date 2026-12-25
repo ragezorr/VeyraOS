@@ -1,4 +1,4 @@
-//! Single nested output. Fullscreen is a negotiated xdg state, not desktop Fill.
+//! Output-local fullscreen. Fullscreen is a negotiated xdg state, not desktop Fill.
 use super::*;
 
 #[derive(Clone, Copy)]
@@ -7,6 +7,13 @@ pub(super) struct Return {
     client: Placement,
     geometry_origin: Point<i32, Logical>,
     extent: Size<i32, Logical>,
+}
+
+impl Return{
+    pub(super) fn remap(&mut self,old:&crate::output_layout::OutputLayout,next:&crate::output_layout::OutputLayout,primary_work:Placement){
+        let (client,extent)=State::remap_saved_placement(self.client,old,next,primary_work);
+        self.client=client;self.extent=extent;
+    }
 }
 
 /// Bound an old geometry only after an output change. Preserve the whole
@@ -80,7 +87,7 @@ impl State {
     }
 
     pub(crate) fn immersive(&self) -> bool {
-        !self.workspace_modal() && !self.space_slide_due() && self.fullscreen_owner().is_some()
+        !self.workspace_modal() && !self.space_slide_due() && self.fullscreen_owner_on_output((0,0).into()).is_some()
     }
 
     pub(super) fn set_fullscreen(
@@ -88,16 +95,18 @@ impl State {
         surface: &ToplevelSurface,
         enter: bool,
         shortcut: bool,
-    ) -> bool {
-        let extent = self.extent;
-        let workspace = self.maximized_placement();
-        let Some(tile) = self.tiles.iter_mut().find(|t| {
-            t.window
-                .toplevel()
-                .is_some_and(|s| s.wl_surface() == surface.wl_surface())
-        }) else {
-            return false;
-        };
+    ) -> bool {self.set_fullscreen_on(surface,enter,shortcut,None)}
+
+    pub(super) fn set_fullscreen_on(&mut self,surface:&ToplevelSurface,enter:bool,shortcut:bool,target:Option<Rectangle<i32,Logical>>)->bool{
+        let Some(index)=self.tiles.iter().position(|t|t.window.toplevel().is_some_and(|s|s.wl_surface()==surface.wl_surface())) else{return false;};
+        let original=self.window_output_rect(&self.tiles[index]);
+        let output=if enter{target.unwrap_or(original)}else{original};
+        let extent=output.size;
+        let workspace=self.workspace_for_tile(&self.tiles[index]);
+        let restore_head=self.tiles[index].fullscreen_return.and_then(|saved|self.output_layout.as_ref().map(|l|
+            l.for_window(Rectangle::new(saved.client.pos,saved.client.size)).logical));
+        let restore_workspace=restore_head.map_or(workspace,|rect|if rect.loc==(0,0).into(){self.maximized_placement()}else{Placement{pos:rect.loc,size:rect.size}});
+        let tile=&mut self.tiles[index];
         let was = tile.requested_mode();
         if (was == WindowMode::Fullscreen) == enter
             || tile.minimized
@@ -118,7 +127,7 @@ impl State {
                 mode: was,
                 client: previous,
                 geometry_origin: tile.window.geometry().loc,
-                extent,
+                extent:original.size,
             });
             tile.compositor_fullscreen = shortcut;
             if was == WindowMode::Normal {
@@ -127,7 +136,7 @@ impl State {
             (
                 WindowMode::Fullscreen,
                 Placement {
-                    pos: (0, 0).into(),
+                    pos: output.loc,
                     size: extent,
                 },
             )
@@ -144,15 +153,16 @@ impl State {
             };
             let restored = if previous_mode == WindowMode::Normal {
                 let mut previous = saved.client;
-                if extent != saved.extent {
+                if restore_head.is_some_and(|head|head.size!=saved.extent||!head.contains(previous.pos))
+                    || (restore_head.is_none() && extent!=saved.extent) {
                     previous.pos =
-                        restored_origin(previous, saved.geometry_origin, header, workspace);
+                        restored_origin(previous, saved.geometry_origin, header, restore_workspace);
                 }
                 previous
             } else {
                 // Recompute Fill/halves against the *current* resized output;
                 // the server header was suppressed only during fullscreen.
-                frame_content_placement(Self::arranged_placement(workspace, previous_mode), header)
+                frame_content_placement(Self::arranged_placement(restore_workspace, previous_mode), header)
             };
             (previous_mode, restored)
         };

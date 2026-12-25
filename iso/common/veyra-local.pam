@@ -1,0 +1,7 @@
+#%PAM-1.0
+# Only systemd's root-owned Veyra tty1 services open this session.
+# Never accept authentication or password changes through this profile.
+auth      requisite pam_deny.so
+account   required  pam_unix.so
+password  requisite pam_deny.so
+session   required  pam_systemd.so class=user type=wayland

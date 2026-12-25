@@ -7,7 +7,15 @@ mod clock_status;
 mod desktop_policy;
 mod desktop_render;
 mod display_backend;
+mod display_runtime;
+mod display_persistence;
+mod output_layout;
+mod secondary_render;
 mod native_cursor;
+mod native_activation;
+mod native_session;
+mod native_sleep;
+mod native_pam;
 mod dock_damage;
 mod dock_glass;
 mod dock_launch;
@@ -57,8 +65,9 @@ fn main() -> std::process::ExitCode {
         #[cfg(feature = "native-drm")]
         {
             let installer = args.len() == 2 && args[1] == "--open-installer";
-            if args.len() != 1 && !installer {
-                eprintln!("Usage: --native-desktop [--open-installer]");
+            let login_screen=args.len()==2 && args[1]=="--login-screen";
+            if args.len() != 1 && !installer && !login_screen {
+                eprintln!("Usage: --native-desktop [--open-installer|--login-screen]");
                 return std::process::ExitCode::from(2);
             }
             if let Err(err) = native_output::check_session() {
@@ -66,7 +75,11 @@ fn main() -> std::process::ExitCode {
                 return std::process::ExitCode::FAILURE;
             }
             veyra_ui::colloid_icons::preload();
-            return match nested::run_with_output::<native_output::NativeOutput>(true, false, false, installer) {
+            let policy=match native_session::Policy::load(){Ok(policy)=>policy,Err(err)=>{eprintln!("Native Veyra account policy: {err}");return std::process::ExitCode::FAILURE;}};
+            let passwordless=policy.as_ref().is_some_and(|p|!p.password);
+            if login_screen&&!passwordless{return std::process::ExitCode::FAILURE;}
+            return match nested::run_with_output::<native_output::NativeOutput>(true, false, false, installer, policy,login_screen) {
+                Ok(Some(session_end::Action::Logout)) if passwordless=>std::process::ExitCode::from(session_end::NATIVE_LOGOUT_EXIT_CODE),
                 Ok(Some(session_end::Action::Restart)) => std::process::ExitCode::from(session_end::RESTART_EXIT_CODE),
                 Ok(_) => std::process::ExitCode::SUCCESS,
                 Err(err) => { eprintln!("Veyra native DRM: {err}"); std::process::ExitCode::FAILURE }
@@ -110,7 +123,8 @@ fn main() -> std::process::ExitCode {
     let open_files = args.len() == 2 && args[0] == "--desktop" && args[1] == "--open-files";
     let open_settings = args.len() == 2 && args[0] == "--desktop" && args[1] == "--open-settings";
     let open_installer=args.len()==2&&args[0]=="--desktop"&&args[1]=="--open-installer";
-    let desktop = open_files || open_settings || open_installer || (args.len() == 1 && args[0] == "--desktop");
+    let login_screen=args.len()==2&&args[0]=="--desktop"&&args[1]=="--login-screen";
+    let desktop = open_files || open_settings || open_installer || login_screen || (args.len() == 1 && args[0] == "--desktop");
     if !desktop && !args.is_empty() {
         eprintln!("Usage: veyra-compositor [--desktop [--open-files | --open-settings | --open-installer] | --kms-preflight | --setup-auth]");
         return std::process::ExitCode::from(2);
@@ -120,7 +134,7 @@ fn main() -> std::process::ExitCode {
     if desktop {
         veyra_ui::colloid_icons::preload();
     }
-    match nested::run(desktop, open_files, open_settings,open_installer) {
+    match nested::run(desktop, open_files, open_settings,open_installer,login_screen) {
         Ok(Some(session_end::Action::Restart)) => {
             println!("VEYRA_NESTED_OUTCOME=restart");
             std::process::ExitCode::from(session_end::RESTART_EXIT_CODE)

@@ -127,7 +127,7 @@ struct DialogRender {
 #[derive(Default)]
 pub(crate) struct SessionRender {
     fonts: Option<veyra_ui::Fonts>,
-    secure: Option<(Key<LockScreenView>, Option<Upload>)>,
+    secure: Option<(Key<LockScreenView>, Option<veyra_shell::secure_power_menu::View>, Option<Upload>)>,
     dialog: Option<DialogRender>,
     dialog_glass: Option<PopupGlass>,
     dialog_glass_failed: bool,
@@ -162,6 +162,7 @@ impl SessionRender {
         scale: f64,
         dark: bool,
         view: LockScreenView,
+        power: Option<veyra_shell::secure_power_menu::View>,
     ) {
         if matches!(view.screen, SessionScreen::Sleeping | SessionScreen::Ending) {
             self.secure = None;
@@ -173,7 +174,7 @@ impl SessionRender {
             dark,
             view,
         };
-        if self.secure.as_ref().is_some_and(|(old, _)| old == &key) {
+        if self.secure.as_ref().is_some_and(|(old,p,_)| old == &key && *p==power) {
             return;
         }
         // Never retain a previously valid lock image if generation/import fails.
@@ -185,7 +186,9 @@ impl SessionRender {
             .fonts
             .as_ref()
             .and_then(|fonts| {
-                veyra_shell::render_lock_screen(&key.layout, key.scale, key.dark, fonts, &key.view)
+                let mut layer=veyra_shell::render_lock_screen(&key.layout,key.scale,key.dark,fonts,&key.view)?;
+                if let Some(p)=power{veyra_shell::secure_power_menu::paint(&mut layer.pixmap,&key.layout,key.scale,fonts,key.view.language,p.menu,p.available,p.hover,p.preview)?;}
+                Some(layer)
             })
             .filter(|layer| {
                 layer.x == 0
@@ -199,7 +202,7 @@ impl SessionRender {
         if upload.is_none() {
             eprintln!("secure session UI unavailable; using opaque black");
         }
-        self.secure = Some((key, upload));
+        self.secure = Some((key,power,upload));
     }
     pub fn draw_secure(
         &self,
@@ -211,7 +214,7 @@ impl SessionRender {
         let damage = Rectangle::from_size(output);
         let black = Color32F::new(0., 0., 0., 1.);
         frame.clear(black, &[damage])?;
-        if let Some((_, Some(layer))) = &self.secure {
+        if let Some((_,_,Some(layer))) = &self.secure {
             if layer
                 .draw(frame, scale, Some(output), f32::from(opacity) / 255.)
                 .is_ok()

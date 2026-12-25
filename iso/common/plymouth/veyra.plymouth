@@ -1,0 +1,7 @@
+[Plymouth Theme]
+Name=VeyraOS
+Description=VeyraOS original boot artwork and Plymouth progress
+ModuleName=script
+[script]
+ImageDir=/usr/share/plymouth/themes/veyra
+ScriptFile=/usr/share/plymouth/themes/veyra/veyra.script

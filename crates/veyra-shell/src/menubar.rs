@@ -210,14 +210,46 @@ pub(super) fn paint_popup_battery(
     );
 }
 
-fn paint_popup_icon(
-    pix: &mut Pixmap,
-    center: (f32, f32),
-    scale: u32,
-    glyph: Glyph,
-    size: (f32, f32),
-    ink: [u8; 3],
-) {
+fn paint_popup_icon(pix:&mut Pixmap,center:(f32,f32),scale:u32,glyph:Glyph,size:(f32,f32),ink:[u8;3]){
+    paint_icon_variant(pix,center,scale,glyph,size,ink,false);
+}
+// Lock-screen status uses the audited menubar's exact paths at the smaller
+// secure-screen optical size. Isolate charging cutout in a miniature pixmap.
+pub(super) fn paint_secure_wifi(pix:&mut Pixmap,center:(f32,f32),scale:u32){
+    paint_icon_variant(pix,(center.0,center.1+0.5),scale,Glyph::Wifi,(16.7,13.),rgb(0xffffff),true);
+}
+pub(super) fn paint_secure_battery(pix:&mut Pixmap,center:(f32,f32),scale:u32,state:BarBattery){
+    paint_icon_variant(pix,center,scale,Glyph::Battery(state),(21.,14.),rgb(0xffffff),true);
+}
+/// A common status highlight coat: the desktop renders it under glyphs
+/// on a transparent bar, the secure screen over its opaque wallpaper.
+fn status_selection_ink(dark_ink:bool)->Color {
+    if dark_ink {Color::from_rgba8(28,32,39,31)}
+    else {Color::from_rgba8(250,249,255,31)}
+}
+
+/// Same compact bar rhythm and hit bounds for drawing and pointer input.
+pub fn secure_power_cell(layout:&Layout)->Rect {
+    let bar=layout.bar();
+    Rect {x:bar.width.saturating_sub(37) as i32,y:1,width:28.min(bar.width),height:bar.height.saturating_sub(2)}
+}
+pub fn paint_secure_power_status(pix:&mut Pixmap,layout:&Layout,scale:u32,highlighted:bool){
+    let cell=secure_power_cell(layout);
+    if cell.height<14||cell.width<14{return}
+    let (cx,cy)=(cell.x as f32+cell.width as f32*0.5,cell.y as f32+cell.height as f32*0.5);
+    if highlighted {
+        if let Some(capsule)=svg_rect(cell.x as f32,cell.y as f32,cell.width as f32,cell.height as f32,cell.height as f32*0.5){
+            let mut paint=Paint::default();paint.set_color(status_selection_ink(false));
+            pix.fill_path(&capsule,&paint,FillRule::Winding,Transform::from_scale(scale as f32,scale as f32),None);
+        }
+    }
+    // Power is circular; the 13 px authored outline has the same optical
+    // height as the rectangular 21x14 battery and 16x12.5 Wi-Fi masks.
+    veyra_ui::icons::draw_icon(pix,veyra_ui::Icon::Power,veyra_ui::Box2::at(cx-6.5,cy-6.5,13.,13.),[255,255,255,255],scale);
+}
+fn paint_icon_variant(
+    pix:&mut Pixmap,center:(f32,f32),scale:u32,glyph:Glyph,size:(f32,f32),ink:[u8;3],topbar:bool,
+){
     let k = scale as f32;
     let (w, h) = (size.0 * k, size.1 * k);
     let (vw, vh) = match glyph {
@@ -236,7 +268,7 @@ fn paint_popup_icon(
         pix: &mut icon,
         transform: Transform::from_row(w / vw, 0., 0., h / vh, x.fract(), y.fract()),
     }
-    .draw(glyph, false);
+    .draw(glyph,topbar);
     for px in icon.data_mut().chunks_exact_mut(4) {
         for i in 0..3 {
             px[i] = ((u16::from(ink[i]) * u16::from(px[3]) + 127) / 255) as u8;
@@ -832,11 +864,7 @@ pub fn render_bar_with_status_popup(
                 // Genuine dark Mac capture #1f1f1f -> #3a3a3a is ~12%
                 // white. Invert the coat on a light backdrop, independently
                 // of the global dark appearance switch.
-                paint.set_color(if dark_ink {
-                    Color::from_rgba8(28, 32, 39, 31)
-                } else {
-                    Color::from_rgba8(250, 249, 255, 31)
-                });
+                paint.set_color(status_selection_ink(dark_ink));
                 paint.blend_mode = BlendMode::DestinationOver;
                 p.pixmap_mut().fill_path(
                     &capsule,
@@ -886,6 +914,49 @@ pub fn render_bar_with_status_popup(
 mod tests {
     use super::*;
 
+    #[test]
+    fn secure_status_glyphs_share_optical_axis_and_topbar_coat(){
+        let layout=Layout::new(320,300);let cell=secure_power_cell(&layout);let cy=12.5;
+        for scale in [1,2]{
+            let mut p=Pixmap::new(320*scale,25*scale).unwrap();
+            crate::control_popup::paint_secure_keyboard(&mut p,veyra_ui::Box2::at(12.75,cy-7.25,14.5,14.5),scale);
+            paint_secure_battery(&mut p,(55.,cy),scale,BarBattery{percent:100,charging:false});
+            paint_secure_wifi(&mut p,(90.,cy),scale);
+            paint_secure_power_status(&mut p,&layout,scale,false);
+            let mut centers=vec![];
+            for (x1,x2) in [(10,30),(42,68),(79,101),(cell.x as u32,cell.x as u32+cell.width)]{
+                let mut ymin=25*scale;let mut ymax=0;let mut seen=false;
+                for y in 0..25*scale {for x in x1*scale..x2*scale{
+                    if p.data()[((y*p.width()+x)*4+3) as usize]>=96{
+                        seen=true;ymin=ymin.min(y);ymax=ymax.max(y);
+                    }
+                }}
+                assert!(seen);
+                let height=(ymax-ymin+1) as f32/scale as f32;
+                let center=(ymin+ymax+1) as f32/(2.*scale as f32);
+                eprintln!("secure glyph scale={scale} height={height} center={center}");
+                assert!((10. ..=12.).contains(&height),"optical height {height}");
+                assert!((center-cy).abs()<=1.5,"optical center {center}");
+                centers.push(center);
+            }
+            let spread=centers.iter().copied().fold(0.,f32::max)-centers.iter().copied().fold(25.,f32::min);
+            assert!(spread<=1.,"axis spread {spread}");
+            p.fill(Color::from_rgba8(100,100,100,255));
+            let mut q=p.clone();
+            paint_secure_power_status(&mut p,&layout,scale,false);
+            paint_secure_power_status(&mut q,&layout,scale,true);
+            let point=((12*scale*p.width()+(cell.x as u32+4)*scale)*4) as usize;
+            // Exact shared 31/255 coat, no opaque gray custom block.
+            assert_eq!(p.data()[point],100);
+            assert!((117..=120).contains(&q.data()[point]));
+            for (i,(a,b)) in p.data().chunks_exact(4).zip(q.data().chunks_exact(4)).enumerate(){
+                if a!=b{
+                    let x=(i%p.width() as usize) as u32/scale;let y=(i/p.width() as usize) as u32/scale;
+                    assert!(x>=cell.x as u32&&x<cell.x as u32+cell.width&&y>=1&&y<24);
+                }
+            }
+        }
+    }
     #[test]
     fn golden_gate_status_pitch_and_selected_pill_keep_disjoint_hits() {
         let fonts = Fonts::load().unwrap();

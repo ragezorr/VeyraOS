@@ -28,7 +28,8 @@ managed device and AP/catalog identity, and known permissions; no auto-start
 or interactive authorization. Supported personal WPA/SAE and open networks,
 and verified eligible saved profiles, are selectable. Enterprise, unsupported
 security, hidden/ambiguous profiles, unknown data, or ambiguous adapters are
-not guessed. New profiles are volatile (not persistent saved credentials).
+not guessed. New profiles default to volatile; the installed-native, explicitly authorized
+remembered-profile exception is described below.
 NetworkManager owns the actual connection. The worker confirms a fresh scan
 or selected active AP; we never publish a proposed connected state.
 
@@ -78,3 +79,26 @@ The existing audio/legacy radio fixtures retain their previous semantics.
 Real native read-only getters may be verified with redacted output.
 No real Wi-Fi disconnect/connect/scan, Bluetooth discovery/pairing, device
 trust, or host power state was changed during implementation and QA.
+
+## Installed-session “Запомнить сеть”
+In trusted installed-native Settings only (the root-owned compositor and policy,
+verified active local console, exact current user, and NetworkManager
+`settings.modify.own=yes`), a new join offers an unchecked “Запомнить сеть”
+choice. When selected, the explicit confirmation asks NetworkManager to create
+a disk profile scoped to that user's `connection.permissions` entry; PSK is
+daemon-owned (secret flags 0) and autoconnect is true. Initial activation still
+uses and rechecks the exact selected AP and fresh catalog identity. The saved
+profile is not BSSID-pinned, permitting normal SSID/security-compatible
+reconnection while that user is logged in. No Veyra plaintext settings or
+credential history is created; the NetworkManager keyfile is its own standard
+root-only credential storage, not an encrypted Veyra wallet. If the checkbox is
+off, the new profile is volatile (no autoconnect, NOT_SAVED flag). Installed
+ordinary joins can also use the narrowly scoped own-profile permission;
+existing eligible saved profiles are activated without creating or rewriting
+them. Live/developer/nested sessions cannot request persistence. Failed or
+uncertain activation is not reported as confirmed or retried automatically;
+NetworkManager may retain an explicitly requested persistent profile after
+activation failure. The worker confirms actual connection, exact AP,
+`Unsaved=false`, user permission and autoconnect without retrieving secrets.
+See official NetworkManager [AddAndActivateConnection2](https://networkmanager.pages.freedesktop.org/NetworkManager/NetworkManager/gdbus-org.freedesktop.NetworkManager.html)
+and [connection settings](https://networkmanager.pages.freedesktop.org/NetworkManager/NetworkManager/settings-connection.html).

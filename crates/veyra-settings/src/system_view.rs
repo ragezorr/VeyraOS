@@ -1,7 +1,7 @@
 //! Native Settings system pages. V41 controls use measured shared artwork.
 //! Live controls only emit bounded broker intents; readback is authoritative.
 use crate::{
-    battery_chart,
+    battery_chart, display_arrangement as arrangement,
     control_client::{ControlHit, ControlTarget, DeviceDirection, DeviceKey},
     hardware_data::{Availability, BatteryState},
     network_data::{BluetoothState, WifiState},
@@ -10,6 +10,7 @@ use crate::{
 use veyra_ui::{
     Box2, ChromePalette, Fonts, Icon, Ink, Painter, TextWeight,
     controls::{self, SliderGeometry},
+    display_ipc::{DisplayMode, DisplayRequest, DisplayStatus},
     network_ipc::{BluetoothAction, RadioAction, RadioKind, RadioState, WifiAction, WifiSecurity},
     rgb, theme_color,
 };
@@ -38,6 +39,8 @@ enum Value {
         signal: Option<u8>,
         connected: bool,
     },
+    DisplaySelect(u32,bool),
+    DisplayAction { request: DisplayRequest, button: &'static str },
     Link(Page),
 }
 struct RadioRowStatus {
@@ -158,6 +161,12 @@ impl Row {
             strong: false,
         }
     }
+    fn display_action(title: impl Into<String>, request: DisplayRequest, button: &'static str) -> Self {
+        let mut row=Self::text(title,"",38.);
+        row.strong=false;
+        row.value=Value::DisplayAction {request,button};
+        row
+    }
     fn table_header() -> Self {
         let mut row = Self::text("Имя", "", 28.);
         row.value = Value::TableHeader;
@@ -178,9 +187,10 @@ enum Block {
     Section(String, bool),
     RadioSection(String, RadioAction, &'static str),
     History(f32),
+    Arrangement,
     Hint(String),
+    Status(String),
     Gap(f32),
-    Refresh,
 }
 fn val(value: Option<&str>) -> String {
     value
@@ -554,10 +564,8 @@ fn refresh_status(scene: &Scene<'_>) -> &'static str {
             }
             _ => false,
         };
-        return if radio_has_action(scene, scene.page) {
+        return if radio_has_action(scene, scene.page) || observed {
             ""
-        } else if observed {
-            "Данные только для чтения"
         } else {
             "Данные недоступны"
         };
@@ -582,14 +590,201 @@ fn refresh_status(scene: &Scene<'_>) -> &'static str {
             return "";
         }
     }
-    if scene.system.loading {
+    if scene.system.loading && !scene.system.refreshed {
         "Получение сведений…"
     } else if scene.system.refreshed || (control_page && scene.control.connected) {
-        "Данные только для чтения"
+        ""
     } else {
         "Данные недоступны"
     }
 }
+fn mode_label(mode: &DisplayMode) -> String {
+    if mode.refresh_mhz==0 {return format!("{} × {} · Частота неизвестна",mode.width,mode.height);}
+    let rate=if mode.refresh_mhz%1000==0 {format!("{}",mode.refresh_mhz/1000)}
+        else {format!("{:.2}",f64::from(mode.refresh_mhz)/1000.)};
+    format!("{} × {} · {rate} Гц",mode.width,mode.height)
+}
+fn display_blocks(scene:&Scene<'_>)->Option<Vec<Block>> {
+    let display=&scene.control.display;
+    let catalog=display.catalog.as_ref()?;
+    let current=catalog.current;
+    let mut blocks=Vec::new();
+    if let Some(trial)=display.trial.as_ref() {
+        blocks.push(Block::NativeHeading("Подтвердить изменения".into()));
+        blocks.push(Block::NativeGroup(vec![
+            Row::text("Автоматический возврат",format!("{} сек.",trial.seconds),38.),
+            Row::display_action("Новые параметры",DisplayRequest::Keep{token:trial.token},"Оставить"),
+            Row::display_action("Прежние параметры",DisplayRequest::Revert{token:trial.token},"Вернуть"),
+        ]));
+        blocks.push(Block::Hint("Если изображение пропало, ничего не нажимайте. Прежние настройки вернутся автоматически.".into()));
+        blocks.push(Block::Gap(10.));
+    } else {
+        let status=match display.status {
+            DisplayStatus::Confirmed=>Some("Параметры подтверждены"),
+            DisplayStatus::Reverted=>Some("Прежние параметры восстановлены"),
+            DisplayStatus::Failed=>Some("Не удалось применить параметры"),
+            DisplayStatus::Unavailable=>Some("Управление дисплеями недоступно"),
+            _=>None,
+        };
+        if let Some(status)=status {
+            blocks.push(Block::Hint(status.into()));
+            blocks.push(Block::Gap(8.));
+        }
+    }
+    if catalog.layout.is_some() {
+        blocks.push(Block::NativeHeading("Расположение дисплеев".into()));
+        blocks.push(Block::Arrangement);
+        blocks.push(Block::Hint(if catalog.extended {"Выберите экран. Перетащите его к соседнему экрану, чтобы изменить расположение."} else {"Выберите экран, чтобы изменить его параметры."}.into()));
+        blocks.push(Block::Gap(8.));
+    }
+    blocks.push(Block::NativeHeading("Подключённые дисплеи".into()));
+    let heads=catalog.heads.iter().map(|head|{
+        let role=if head.primary&&head.active {"Основной"}
+            else if head.active&&head.current.is_some()&&catalog.extended {"Расширение"}
+            else if head.active&&head.current.is_some()&&current.is_some()&&catalog.heads.iter().any(|h|h.primary&&h.active) {"Дублирование"}
+            else if head.active {"Активен"}
+            else if catalog.writable {"Не используется"}
+            else {"Подключён"};
+        let mode=head.current.and_then(|id|head.modes.iter().find(|m|m.id==id))
+            .map_or_else(||"Текущий режим неизвестен".into(),mode_label);
+        let mut row=Row::text(head.label.clone(),role,48.);
+        row.art=Art::Page(Page::Display);
+        row.sub=Some(mode);
+        if catalog.layout.is_some() && head.active && catalog.writable {
+            let selected=arrangement::selected(catalog,scene.display_selected).is_some_and(|p|p.config.output==head.id);
+            row.sub=Some(format!("{role} · {}",row.sub.as_deref().unwrap_or("")));
+            row.value=Value::DisplaySelect(head.id,selected);
+        }
+        row
+    }).collect::<Vec<_>>();
+    blocks.push(Block::NativeGroup(if heads.is_empty() {
+        vec![Row::text("Дисплеи","Не обнаружены",39.)]
+    } else {heads}));
+    blocks.push(Block::Gap(10.));
+    let brightness=scene.system.hardware.brightness.map(|b|u16::from(b.percent));
+    blocks.push(Block::NativeGroup(vec![Row::range("Яркость",brightness,SliderGlyph::Sun,
+        availability(scene.system.hardware.brightness_availability,"Нет подсветки"),ControlTarget::Brightness)]));
+    blocks.push(Block::Gap(10.));
+    if let Some(layout)=catalog.layout {
+        if let Some(p)=arrangement::selected(catalog,scene.display_selected) {
+            let config=p.config;
+            if let Some(head)=catalog.heads.iter().find(|h|h.id==config.output){
+                let action=|title:String, proposed:Option<veyra_ui::display_ipc::DisplayLayout>, label:&'static str| {
+                    proposed.filter(|l|*l!=layout && catalog.writable).map_or_else(
+                        ||Row::text(title.clone(),"Недоступно",38.),
+                        |l|Row::display_action(title.clone(),DisplayRequest::ApplyLayout{topology:catalog.topology,layout:l},label))
+                };
+                blocks.push(Block::NativeHeading(format!("Параметры: {}",head.label)));
+                let mut rows=vec![Row::text("Роль",if config.output==layout.primary {"Основной"} else if layout.extended {"Расширение"} else {"Дублирование"},39.)];
+                if config.output!=layout.primary && catalog.writable {
+                    rows.push(action("Основной дисплей".into(),arrangement::primary(catalog,config.output),"Назначить"));
+                }
+                if arrangement::placements(layout).count()>1 {
+                    rows.push(action(if layout.extended {"Дублировать дисплеи"}else{"Расширить рабочий стол"}.into(),
+                        arrangement::set_extended(catalog,!layout.extended),"Проверить"));
+                }
+                blocks.push(Block::NativeGroup(rows));blocks.push(Block::Gap(10.));
+                blocks.push(Block::NativeHeading("Разрешение и частота".into()));
+                blocks.push(Block::NativeGroup(head.modes.iter().map(|mode|{
+                    if mode.id==config.mode {Row::text(mode_label(mode),"Текущий",38.)}
+                    else {action(mode_label(mode),arrangement::config(catalog,veyra_ui::display_ipc::DisplayConfig{mode:mode.id,..config}),"Проверить")}
+                }).collect()));
+                blocks.push(Block::Gap(10.));
+                blocks.push(Block::NativeHeading("Масштаб интерфейса".into()));
+                blocks.push(Block::NativeGroup(veyra_ui::display_ipc::SCALES.into_iter().map(|scale|{
+                    if scale==config.scale_percent {Row::text(format!("{scale}%"),"Текущий",38.)}
+                    else {action(format!("{scale}%"),arrangement::config(catalog,veyra_ui::display_ipc::DisplayConfig{scale_percent:scale,..config}),"Проверить")}
+                }).collect()));
+                blocks.push(Block::Gap(8.));
+                blocks.push(Block::Hint("Изменения всех дисплеев требуют подтверждения.".into()));
+            }
+        }
+        if !catalog.writable || !scene.control.connected {
+            blocks.push(Block::Hint("Параметры дисплеев доступны только для чтения в этом сеансе.".into()));
+        }
+        return Some(blocks);
+    }
+    if let Some(config)=current {
+        if let Some(head)=catalog.heads.iter().find(|head|head.id==config.output && head.primary) {
+            if let Some(mode)=head.modes.iter().find(|m|m.id==config.mode) {
+                let logical=|x:u16| (f64::from(x)*100./f64::from(config.scale_percent.max(1))).round() as u32;
+                blocks.push(Block::NativeHeading("Параметры основного дисплея".into()));
+                blocks.push(Block::NativeGroup(vec![
+                    Row::text("Разрешение",format!("{} × {}",mode.width,mode.height),39.),
+                    Row::text("Рабочая область",format!("{} × {}",logical(mode.width),logical(mode.height)),39.),
+                    Row::text("Частота обновления",if mode.refresh_mhz==0 {UNAVAILABLE.into()}else{format!("{:.2} Гц",f64::from(mode.refresh_mhz)/1000.)},39.),
+                    Row::text("Масштаб",format!("{}%",config.scale_percent),39.),
+                ]));
+                blocks.push(Block::Gap(10.));
+            }
+            blocks.push(Block::NativeHeading("Разрешение и частота".into()));
+            let modes=head.modes.iter().map(|mode|{
+                let current_mode=mode.id==config.mode;
+                let label=mode_label(mode);
+                if current_mode {
+                    Row::text(label,"Текущий",38.)
+                } else if catalog.writable {
+                    Row::display_action(label,DisplayRequest::Apply {
+                        topology:catalog.topology,
+                        config: veyra_ui::display_ipc::DisplayConfig {mode:mode.id,..config},
+                    },"Проверить")
+                } else {
+                    Row::text(label,if mode.preferred {"Рекомендовано"} else{""},38.)
+                }
+            }).collect::<Vec<_>>();
+            if !modes.is_empty() {blocks.push(Block::NativeGroup(modes));blocks.push(Block::Gap(10.));}
+            if catalog.writable {
+                blocks.push(Block::NativeHeading("Масштаб интерфейса".into()));
+                blocks.push(Block::NativeGroup(veyra_ui::display_ipc::SCALES.into_iter().map(|scale|{
+                    if scale==config.scale_percent {
+                        Row::text(format!("{scale}%"),"Текущий",38.)
+                    }else{
+                        Row::display_action(format!("{scale}%"),DisplayRequest::Apply {
+                            topology:catalog.topology,
+                            config: veyra_ui::display_ipc::DisplayConfig {scale_percent:scale,..config},
+                        },"Проверить")
+                    }
+                }).collect()));
+                blocks.push(Block::Gap(8.));
+                blocks.push(Block::Hint(if catalog.extended {
+                    "Изменения основного дисплея требуют подтверждения. Дополнительные дисплеи расширяют рабочий стол. Настройка их режимов пока недоступна."
+                } else if catalog.heads.iter().filter(|h|h.active&&h.current.is_some()).count()>1 {
+                    "Изменения основного дисплея требуют подтверждения. Дополнительные активные дисплеи дублируют изображение."
+                } else {
+                    "Изменения основного дисплея требуют подтверждения."
+                }.into()));
+            }
+        }
+    }
+    if current.is_none() {
+        // Sysfs inventory in a nested session can advertise dimensions but
+        // cannot reveal refresh timings, active KMS mode or primary display.
+        // Keep its rows separate from Veyra's observed Wayland window output.
+        for head in &catalog.heads {
+            if head.modes.is_empty() {continue;}
+            blocks.push(Block::NativeHeading(format!("Режимы: {}",head.label)));
+            blocks.push(Block::NativeGroup(head.modes.iter().map(|mode|
+                Row::text(mode_label(mode),if mode.preferred {"Рекомендовано"}else{""},38.)
+            ).collect()));
+            blocks.push(Block::Gap(8.));
+        }
+        let output=&scene.system.output;
+        let dimensions=|size:Option<(u32,u32)>| size.map_or_else(||UNAVAILABLE.into(),|(w,h)|format!("{w} × {h}"));
+        blocks.push(Block::NativeHeading("Окно Veyra".into()));
+        blocks.push(Block::NativeGroup(vec![
+            Row::text("Рабочая область",dimensions(output.logical_size),39.),
+            Row::text("Размер буфера экрана",dimensions(output.pixel_size),39.),
+            Row::text("Масштаб окна",output.scale.map_or_else(||UNAVAILABLE.into(),|v|format!("{v}×")),39.),
+            Row::text("Частота окна",output.refresh_millihz.map_or_else(||UNAVAILABLE.into(),|v|format!("{:.2} Гц",f64::from(v)/1000.)),39.),
+        ]));
+        blocks.push(Block::Gap(8.));
+    }
+    if !catalog.writable || !scene.control.connected {
+        blocks.push(Block::Hint("Физические режимы доступны только для чтения в этом сеансе. Параметры окна Veyra не являются параметрами физического монитора.".into()));
+    }
+    Some(blocks)
+}
+
 fn blocks(scene: &Scene<'_>) -> Vec<Block> {
     let s = scene.system;
     let mut result = match scene.page {
@@ -620,8 +815,6 @@ fn blocks(scene: &Scene<'_>) -> Vec<Block> {
                     Row::text("Архитектура", val(about.architecture.as_deref()), 36.),
                     Row::text("Модель", val(about.device_model.as_deref()), 36.),
                 ]),
-                Block::Gap(10.),
-                Block::Hint("Сведения о системе доступны только для чтения.".into()),
             ]
         }
         Page::Wifi if scene.control.radio_authoritative => live_wifi_blocks(scene),
@@ -710,6 +903,7 @@ fn blocks(scene: &Scene<'_>) -> Vec<Block> {
                 Block::Gap(10.),Block::RadioSection("Подключённые устройства".into(),RadioAction::Bluetooth(BluetoothAction::Scan),"Найти"),Block::Group(rows),Block::Gap(10.),
                 Block::Hint("Показаны сведения о подключённых устройствах. Поиск и подключение не выполняются. Только чтение.".into())]
         }
+        Page::Display if scene.control.display.catalog.is_some() => display_blocks(scene).unwrap_or_default(),
         Page::Display => {
             let output = &s.output;
             let logical = if output.logical_derived {
@@ -739,7 +933,7 @@ fn blocks(scene: &Scene<'_>) -> Vec<Block> {
                     Row::text("Масштаб",output.scale.map_or_else(||UNAVAILABLE.into(),|v|format!("{v}×")),39.),
                     Row::text("Частота обновления",refresh,39.),
                 ]),
-                Block::Gap(10.),Block::Hint("Параметры относятся к окну Veyra. Они могут отличаться от параметров физического монитора.".into()),
+                Block::Gap(10.),Block::Hint("Параметры относятся к окну Veyra, не к физическим мониторам. Управление физическими дисплеями недоступно во вложенном сеансе.".into()),
                 Block::Gap(10.),
                 Block::NativeGroup(vec![Row::range("Яркость",brightness,SliderGlyph::Sun,
                     availability(s.hardware.brightness_availability,"Нет подсветки"),ControlTarget::Brightness)]),
@@ -853,10 +1047,19 @@ fn blocks(scene: &Scene<'_>) -> Vec<Block> {
         }
         _ => Vec::new(),
     };
-    // This is an explicit read-only refresh, not any of the reference's
-    // demonstration controls or an unimplemented host setter.
-    result.push(Block::Gap(12.));
-    result.push(Block::Refresh);
+    // The page and device broker refresh automatically. Show only genuine
+    // exceptional/readback messages, never a development refresh control.
+    if scene.page != Page::General {
+        let status = refresh_status(scene);
+        let message = if status.is_empty() {
+            amplified_readback(scene)
+        } else {
+            Some(status.to_owned())
+        };
+        // Reserve one small text line to avoid jumping content while a
+        // slider is dragged or an asynchronous readback arrives.
+        result.push(Block::Status(message.unwrap_or_default()));
+    }
     result.push(Block::Gap(16.));
     result
 }
@@ -925,9 +1128,10 @@ fn height(block: &Block, width: f32, compact: bool) -> f32 {
         }
         Block::RadioSection(..) => 29.,
         Block::History(height) => *height,
+        Block::Arrangement=>arrangement::HEIGHT,
         Block::Hint(text) => wrap_lines(text, 11.5, (width - 4.).max(1.)).len() as f32 * 16.1,
+        Block::Status(_) => 18.,
         Block::Gap(n) => *n,
-        Block::Refresh => 28.,
     }
 }
 pub(crate) fn content_height(scene: &Scene<'_>, width: f32, compact: bool) -> f32 {
@@ -1009,6 +1213,10 @@ pub(crate) fn action_bounds(scene: &Scene<'_>, width: f32, compact: bool) -> Vec
                         } if scene.control.can_radio(action) => {
                             actions.push((Hit::Radio(action), radio_button(r)));
                         }
+                        Value::DisplaySelect(id,_) if scene.control.display.trial.is_none() && !scene.control.busy => actions.push((Hit::DisplaySelect(id),r)),
+                        Value::DisplayAction{request,..} if scene.control.can_display(request) => {
+                            actions.push((Hit::Display(request),radio_button(r)));
+                        }
                         Value::Link(page) => actions.push((Hit::Page(page), r)),
                         Value::Range(Some(value), _, _, target)
                             if scene.control.can_set(target) =>
@@ -1051,10 +1259,16 @@ pub(crate) fn action_bounds(scene: &Scene<'_>, width: f32, compact: bool) -> Vec
             Block::RadioSection(_, action, _) if scene.control.can_radio(action) => {
                 actions.push((Hit::Radio(action), section_button(width, y)));
             }
-            Block::History(_) => actions.extend(battery_chart::actions(Box2::at(0., y, width, h))),
-            Block::Refresh if !scene.system.loading => {
-                actions.push((Hit::Refresh, refresh_bounds(width, y)));
+            Block::Arrangement if scene.control.display.trial.is_none() && !scene.control.busy => {
+                if let Some(c)=scene.control.display.catalog.as_ref().filter(|c|c.writable) {
+                    if let Some(l)=c.layout{
+                        for (id,mut b) in arrangement::diagram(c,l,width).1 {
+                            b.y+=y;actions.push((Hit::DisplayMonitor(id),b));
+                        }
+                    }
+                }
             }
+            Block::History(_) => actions.extend(battery_chart::actions(Box2::at(0., y, width, h))),
             _ => {}
         }
         y += h;
@@ -1110,10 +1324,6 @@ pub(crate) fn control_value(
     }
     None
 }
-fn refresh_bounds(width: f32, y: f32) -> Box2 {
-    Box2::at((width - 108.).max(2.), y, 106., 27.)
-}
-
 fn status_switch(p: &mut Painter<'_>, r: Box2, on: bool, enabled: bool, dark: bool) {
     controls::settings_switch_large(
         p,
@@ -1275,6 +1485,9 @@ fn draw_row(
     last_native: bool,
     stripe: bool,
 ) {
+    if matches!(row.value,Value::DisplaySelect(_,true)) {
+        p.fill(Box2::at(r.x+4.,r.y+3.,r.w-8.,r.h-6.),7.,theme_color(dark,0xd5e9ff,0x244765));
+    }
     let left = match row.art {
         Art::None => 10.,
         Art::Page(page) => {
@@ -1474,6 +1687,16 @@ fn draw_row(
                     dark,
                 );
             }
+        }
+        Value::DisplaySelect(_,selected) => {
+            draw_text_row(p,r,&row.title,if *selected {"Выбран"} else {"Выбрать"},row.sub.as_deref(),left,false,palette);
+        }
+        Value::DisplayAction{request,button} => {
+            let bound=radio_button(r);
+            let label=view::fitted_text(p,&row.title,13.,TextWeight::Regular,(bound.x-r.x-left-8.).max(0.));
+            p.text(&label,r.x+left,r.y+r.h*0.5+4.5,13.,false,palette.ink);
+            radio_action_button(p,bound,button,scene.control.can_display(*request),
+                scene.hover==Some(Hit::Display(*request)),dark);
         }
         Value::TableHeader => {
             p.fill(r, 0., theme_color(dark, 0xededed, 0x343235));
@@ -1679,6 +1902,27 @@ pub(crate) fn draw(
                     dark,
                 );
             }
+            Block::Arrangement => {
+                if let Some(c)=scene.control.display.catalog.as_ref(){
+                    if let Some(l)=scene.display_preview.or(c.layout){
+                        view::settings_card(p,Box2::at(0.,y,width,h),dark);
+                        let selected=arrangement::selected(c,scene.display_selected).map(|p|p.config.output);
+                        for(id,mut b) in arrangement::diagram(c,l,width).1{
+                            b.y+=y;
+                            let chosen=selected==Some(id);
+                            p.fill(b,5.,theme_color(dark,if chosen{0x007aff}else{0x97a9bd},if chosen{0x3478d9}else{0x536775}));
+                            let inner=Box2::at(b.x+3.,b.y+3.,(b.w-6.).max(1.),(b.h-6.).max(1.));
+                            p.fill(inner,3.,theme_color(dark,if chosen{0xcbe4ff}else{0xe2e9f0},if chosen{0x254b77}else{0x354658}));
+                            if id==l.primary {p.fill(Box2::at(inner.x+2.,inner.y+2.,(inner.w-4.).max(1.),4.),1.,theme_color(dark,0xffffff,0xe2e7f0));}
+                            let name=c.heads.iter().find(|head|head.id==id).map(|head|head.label.as_str()).unwrap_or("");
+                            if b.h>=24. && b.w>=30. {
+                                let text=view::fitted_text(p,name,10.,TextWeight::Regular,(b.w-8.).max(0.));
+                                p.center(&text,b.x+b.w/2.,b.y+b.h/2.+4.,10.,false,palette.ink);
+                            }
+                        }
+                    }
+                }
+            }
             Block::History(_) => {
                 battery_chart::draw(
                     p,
@@ -1698,42 +1942,11 @@ pub(crate) fn draw(
                 11.5,
                 palette.muted,
             ),
-            Block::Refresh => {
-                let b = refresh_bounds(width, y);
-                view::settings_button(
-                    p,
-                    b,
-                    dark,
-                    !scene.system.loading,
-                    scene.hover == Some(Hit::Refresh),
-                );
-                p.center(
-                    if scene.system.loading {
-                        "Обновление…"
-                    } else {
-                        "Обновить"
-                    },
-                    b.x + b.w / 2.,
-                    b.y + 17.,
-                    12.,
-                    false,
-                    if scene.system.loading {
-                        palette.muted
-                    } else {
-                        palette.ink
-                    },
-                );
-                let status = refresh_status(scene);
-                let amplification = amplified_readback(scene);
-                let label = if status.is_empty() || status == "Данные только для чтения"
-                {
-                    amplification.as_deref().unwrap_or(status)
-                } else {
-                    status
-                };
-                let text =
-                    view::fitted_text(p, label, 11., TextWeight::Regular, (b.x - 12.).max(0.));
-                p.text(&text, 2., b.y + 17., 11., false, palette.muted);
+            Block::Status(text) => {
+                if !text.is_empty() {
+                    let text = view::fitted_text(p, text, 11., TextWeight::Regular, (width - 4.).max(0.));
+                    p.text(&text, 2., y + 13., 11., false, palette.muted);
+                }
             }
             Block::Gap(_) => {}
         }
@@ -1749,6 +1962,7 @@ mod tests {
     use crate::{system_data::SystemSnapshot, view::Theme};
     fn scene(s: &SystemSnapshot, page: Page) -> Scene<'_> {
         Scene {
+            display_selected:None,display_preview:None,
             panel: None,
             dock: Default::default(),
             keyboard: Default::default(),
@@ -1773,6 +1987,118 @@ mod tests {
             maximized: false,
         }
     }
+    fn display_control(writable:bool)->crate::control_client::ControlState {
+        use veyra_ui::display_ipc::*;
+        crate::control_client::ControlState{
+            connected:true,brightness_writable:true,
+            display:DisplayState{catalog:Some(DisplayCatalog{
+                topology:7, writable,extended:false,layout:None,
+                heads:vec![
+                    DisplayHead{id:1,label:"Test panel".into(),active:true,primary:true,current:Some(1),
+                        modes:vec![DisplayMode{id:1,width:1920,height:1080,refresh_mhz:60000,preferred:true},
+                            DisplayMode{id:2,width:1920,height:1080,refresh_mhz:75000,preferred:false}]},
+                    DisplayHead{id:2,label:"Test mirror".into(),active:true,primary:false,current:Some(1),
+                        modes:vec![DisplayMode{id:1,width:1280,height:720,refresh_mhz:60000,preferred:true}]}
+                ],current:Some(DisplayConfig{output:1,mode:1,scale_percent:100})
+            }),status:DisplayStatus::Idle,trial:None},
+            ..Default::default()
+        }
+    }
+    #[test]
+    fn display_modes_scaling_and_trial_controls_share_exact_bounds() {
+        use veyra_ui::display_ipc::*;
+        let mut snapshot=SystemSnapshot::default();
+        snapshot.hardware.brightness=Some(crate::hardware_data::BrightnessData{percent:65});
+        let control=display_control(true);
+        let mut view=scene(&snapshot,Page::Display);view.control=&control;
+        let mode=Hit::Display(DisplayRequest::Apply{topology:7,config:DisplayConfig{output:1,mode:2,scale_percent:100}});
+        let scale=Hit::Display(DisplayRequest::Apply{topology:7,config:DisplayConfig{output:1,mode:1,scale_percent:125}});
+        for width in [260.,492.] {
+            let compact=width<400.;
+            let actions=action_bounds(&view,width,compact);
+            for target in [mode,scale] {
+                let (_,bounds)=actions.iter().find(|(h,_)|*h==target).expect("actual display action");
+                assert!(bounds.x>=0.&&bounds.w>0.&&bounds.x+bounds.w<=width);
+                assert_eq!(hit(&view,width,compact,(f64::from(bounds.x+bounds.w/2.),f64::from(bounds.y+bounds.h/2.))),Some(target));
+            }
+            assert!(!actions.iter().any(|(h,_)|matches!(h,Hit::Display(DisplayRequest::Apply{config,..}) if config.output!=1)));
+            assert!(actions.iter().any(|(h,_)|matches!(h,Hit::Control(ControlHit::Slider(ControlTarget::Brightness,_)))));
+        }
+        let mut trial=display_control(true);
+        trial.display.status=DisplayStatus::Applied;
+        trial.display.trial=Some(DisplayTrial{token:19,seconds:10});
+        view.control=&trial;
+        let actions=action_bounds(&view,260.,true);
+        let writes=actions.iter().filter_map(|(h,_)|match h{Hit::Display(d)=>Some(*d),_=>None}).collect::<Vec<_>>();
+        assert_eq!(writes,vec![DisplayRequest::Keep{token:19},DisplayRequest::Revert{token:19}]);
+        assert!(!actions.iter().any(|(h,_)|matches!(h,Hit::Control(_))));
+        assert!(actions.iter().filter(|(h,_)|matches!(h,Hit::Display(_))).all(|(_,b)|b.y<160.));
+    }
+    #[test]
+    fn display_extended_label_without_fake_secondary_controls() {
+        let snapshot=SystemSnapshot::default();
+        let mut control=display_control(true);
+        control.display.catalog.as_mut().unwrap().extended=true;
+        let mut view=scene(&snapshot,Page::Display);view.control=&control;
+        let groups=display_blocks(&view).unwrap();
+        let rows=groups.iter().filter_map(|b|match b{Block::NativeGroup(rows)=>Some(rows),_=>None}).flatten().collect::<Vec<_>>();
+        assert!(rows.iter().any(|r|r.title=="Test mirror"&&matches!(&r.value,Value::Text(v) if v=="Расширение")));
+        assert!(!rows.iter().any(|r|matches!(&r.value,Value::Text(v) if v=="Дублирование")));
+        assert!(groups.iter().any(|b|matches!(b,Block::Hint(v) if v.contains("расширяют рабочий стол")&&v.contains("Настройка их режимов пока недоступна"))));
+        assert!(!action_bounds(&view,260.,true).iter().any(|(h,_)|matches!(h,Hit::Display(DisplayRequest::Apply{config,..}) if config.output!=1)));
+    }
+    #[test]
+    fn full_layout_diagram_selects_secondary_and_only_actual_layout_requests() {
+        use veyra_ui::display_ipc::*;
+        let snapshot=SystemSnapshot::default();
+        let mut control=display_control(true);
+        let c=control.display.catalog.as_mut().unwrap();
+        c.extended=true;
+        let mut placements=[None;MAX_HEADS];
+        placements[0]=Some(DisplayPlacement{config:c.current.unwrap(),x:0,y:0});
+        placements[1]=Some(DisplayPlacement{config:DisplayConfig{output:2,mode:1,scale_percent:100},x:1920,y:0});
+        c.layout=Some(DisplayLayout{primary:1,extended:true,placements});
+        assert!(c.valid());
+        let mut view=scene(&snapshot,Page::Display);view.control=&control;view.display_selected=Some(2);
+        for width in [260.,492.]{
+            let compact=width<400.;
+            let actions=action_bounds(&view,width,compact);
+            assert!(actions.iter().any(|(h,b)|*h==Hit::DisplayMonitor(2)&&b.w>0.));
+            assert!(actions.iter().any(|(h,_)|*h==Hit::DisplaySelect(2)));
+            assert!(actions.iter().any(|(h,_)|matches!(h,Hit::Display(DisplayRequest::ApplyLayout{layout,..}) if layout.primary==2)));
+            assert!(actions.iter().any(|(h,_)|matches!(h,Hit::Display(DisplayRequest::ApplyLayout{layout,..}) if !layout.extended)));
+            assert!(!actions.iter().any(|(h,_)|matches!(h,Hit::Display(DisplayRequest::Apply{..}))));
+            for(h,b) in actions.iter().filter(|(h,_)|matches!(h,Hit::Display(_)|Hit::DisplayMonitor(_)|Hit::DisplaySelect(_))){
+                assert_eq!(hit(&view,width,compact,(f64::from(b.x+b.w/2.),f64::from(b.y+b.h/2.))),Some(*h));
+            }
+        }
+    }
+    #[test]
+    fn display_read_only_never_exposes_mutating_hits() {
+        let snapshot=SystemSnapshot::default();
+        let control=display_control(false);
+        let mut view=scene(&snapshot,Page::Display);view.control=&control;
+        assert!(!action_bounds(&view,492.,false).iter().any(|(h,_)|matches!(h,Hit::Display(_))));
+        assert_ne!(mode_label(&control.display.catalog.as_ref().unwrap().heads[0].modes[0]),
+                   mode_label(&control.display.catalog.as_ref().unwrap().heads[0].modes[1]));
+        let mut observed=display_control(false);
+        let catalog=observed.display.catalog.as_mut().unwrap();
+        catalog.current=None;
+        for head in &mut catalog.heads {
+            head.primary=false;head.current=None;
+            for mode in &mut head.modes {mode.refresh_mhz=0;}
+        }
+        view.control=&observed;
+        let groups=display_blocks(&view).unwrap();
+        assert!(groups.iter().any(|b| matches!(b,Block::NativeHeading(v) if v=="Окно Veyra")));
+        let all=groups.iter().filter_map(|b|match b{Block::NativeGroup(rows)=>Some(rows),_=>None}).flatten().collect::<Vec<_>>();
+        assert!(all.iter().any(|r|r.title.contains("Частота неизвестна")));
+        assert!(!all.iter().any(|r|matches!(&r.value,Value::Text(v) if v=="Дублирование")));
+        for width in [260.,492.] {
+            assert!(content_height(&view,width,width<400.).is_finite());
+        }
+    }
+
     #[test]
     fn footer_reports_current_direction_capability_pending_and_ack() {
         use crate::control_client::{ControlState, EndpointControl};
@@ -1800,12 +2126,12 @@ mod tests {
         assert_eq!(status(&control, Page::Sound, DeviceDirection::Output), "");
         assert_eq!(
             status(&control, Page::Sound, DeviceDirection::Input),
-            "Данные только для чтения"
+            ""
         );
         assert_eq!(status(&control, Page::Display, DeviceDirection::Output), "");
         assert_eq!(
             status(&control, Page::Wifi, DeviceDirection::Output),
-            "Данные только для чтения"
+            ""
         );
         control.pending = Some(ControlHit::Slider(ControlTarget::OutputVolume, 50));
         assert_eq!(status(&control, Page::Sound, DeviceDirection::Output), "");
@@ -1822,7 +2148,7 @@ mod tests {
         control.connected = false;
         assert_eq!(
             status(&control, Page::Sound, DeviceDirection::Output),
-            "Данные только для чтения"
+            ""
         );
     }
 
@@ -1878,6 +2204,7 @@ mod tests {
                         scan: true,
                         join: true,
                         disconnect: true,
+                        remember: false,
                     },
                 },
                 ..Default::default()
@@ -2174,6 +2501,31 @@ mod tests {
     }
 
     #[test]
+    fn system_pages_have_no_debug_footer_and_keep_exceptional_status() {
+        for snapshot in [
+            SystemSnapshot::default(),
+            SystemSnapshot { loading: true, ..Default::default() },
+            SystemSnapshot { refreshed: true, ..Default::default() },
+            SystemSnapshot { loading: true, refreshed: true, ..Default::default() },
+        ] {
+            let general = scene(&snapshot, Page::General);
+            assert!(blocks(&general).iter().all(|b| !matches!(b, Block::Hint(_) | Block::Status(_))));
+            for page in [Page::Wifi, Page::Bluetooth, Page::Display, Page::Sound, Page::Battery] {
+                let device = scene(&snapshot, page);
+                // No generic read-only label, no loading flash after first observation.
+                if snapshot.refreshed {
+                    assert_eq!(refresh_status(&device), "");
+                }
+                for width in [356., 492.] {
+                    assert!(content_height(&device, width, width < 400.).is_finite());
+                }
+            }
+        }
+        let missing = SystemSnapshot::default();
+        assert!(blocks(&scene(&missing, Page::Sound)).iter()
+            .any(|b| matches!(b, Block::Status(text) if text == "Данные недоступны")));
+    }
+    #[test]
     fn native_cards_have_inset_hairline_and_no_outside_frame_both_scales() {
         let snapshot = SystemSnapshot::default();
         let fonts = Fonts::load().unwrap();
@@ -2232,6 +2584,7 @@ mod tests {
                         scan: true,
                         join: true,
                         disconnect: true,
+                        remember: false,
                     },
                 },
                 ..Default::default()

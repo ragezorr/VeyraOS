@@ -14,12 +14,16 @@ use std::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
+    Preflight,
     Partition,
     Filesystems,
     Fixture,
+    Copy,
+    Configure,
     Verify,
 }
 impl Phase {
+    pub const LIVE:[Self;6]=[Self::Preflight,Self::Partition,Self::Filesystems,Self::Copy,Self::Configure,Self::Verify];
     pub const ALL: [Self; 4] = [
         Self::Partition,
         Self::Filesystems,

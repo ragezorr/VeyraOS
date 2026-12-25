@@ -105,6 +105,11 @@ fn labels(t: &libc::tm) -> Option<(String, String)> {
     ))
 }
 
+pub(crate) fn localized_lock_date(language:veyra_shell::LoginLanguage)->Option<String>{
+    let epoch=SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs().try_into().ok()?;
+    let t=local_time(epoch)?;
+    language.date(t.tm_wday.try_into().ok()?,t.tm_mon.try_into().ok()?,t.tm_mday)
+}
 fn lock_date(t: &libc::tm) -> Option<String> {
     const WEEKDAYS: [&str; 7] = [
         "Воскресенье",

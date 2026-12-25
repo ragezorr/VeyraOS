@@ -28,7 +28,8 @@ pub(crate) struct Dialog {
 impl Dialog {
     pub fn action(action: RadioAction, generation: u64, radio: &RadioSnapshot) -> Option<Self> {
         let secret = action.requires_secret(radio);
-        if !action.requires_confirmation(radio) && !secret {
+        let remember=matches!(action,RadioAction::Wifi(WifiAction::Join(key)) if RadioAction::Wifi(WifiAction::RememberJoin(key)).available(radio));
+        if !action.requires_confirmation(radio) && !secret && !remember {
             return None;
         }
         let (icon, title, message, confirm) = match action {
@@ -97,7 +98,7 @@ impl Dialog {
             _ => return None,
         };
         let kind = secret.then_some(InputKind::Wifi);
-        Some(Self::new(
+        let mut dialog=Self::new(
             Purpose::Action(action),
             generation,
             icon,
@@ -106,7 +107,9 @@ impl Dialog {
             kind,
             None,
             confirm,
-        ))
+        );
+        if remember {dialog.view.remember=Some(false);}
+        Some(dialog)
     }
     pub fn prompt(prompt: &PairPrompt, generation: u64, radio: &RadioSnapshot) -> Option<Self> {
         let label = bt_label(radio, prompt.device)?;
@@ -193,10 +196,27 @@ impl Dialog {
                 confirm_label: Some(confirm),
                 cancel_label: "Отмена",
                 can_submit: kind.is_none(),
+                remember:None,
+                remember_focused:false,
             },
         }
     }
+    pub fn submission_action(&self,action:RadioAction)->RadioAction {
+        match (action,self.view.remember) {
+            (RadioAction::Wifi(WifiAction::Join(key)),Some(true))=>RadioAction::Wifi(WifiAction::RememberJoin(key)),
+            _=>action,
+        }
+    }
+    pub fn remember_focus(&mut self,focused:bool){
+        if self.view.remember.is_none(){return;}
+        self.view.remember_focused=focused;
+        if let Some(field)=self.view.field.as_mut(){field.focused=!focused;}
+    }
+    pub fn toggle_remember(&mut self){
+        if let Some(value)=self.view.remember.as_mut(){*value=!*value;}
+    }
     pub fn input(&mut self, text: &str) {
+        if self.view.remember_focused{return;}
         let Some(kind) = self.kind else {
             return;
         };
@@ -213,10 +233,12 @@ impl Dialog {
         self.refresh();
     }
     pub fn backspace(&mut self) {
+        if self.view.remember_focused{return;}
         self.secret.pop();
         self.refresh();
     }
     pub fn clear(&mut self) {
+        if self.view.remember_focused{return;}
         self.secret.clear();
         self.refresh();
     }
@@ -282,6 +304,30 @@ mod tests {
             },
             ..Default::default()
         }
+    }
+    #[test]
+    fn remember_checkbox_defaults_off_and_only_for_new_authorized_network(){
+        use veyra_ui::network_ipc::{NetworkKey,WifiNetwork,WifiSecurity,WifiSnapshot,WifiCapabilities,RadioState};
+        let key=NetworkKey(4);
+        let action=RadioAction::Wifi(WifiAction::Join(key));
+        let mut r=RadioSnapshot{wifi:WifiSnapshot{
+            enabled:Some(true),state:RadioState::Disconnected,current:None,
+            networks:Some(vec![WifiNetwork{key,label:"QA Open".into(),signal:Some(80),
+                security:WifiSecurity::Open,saved:false,active:false,joinable:true}]),
+            capabilities:WifiCapabilities{join:true,remember:true,..Default::default()},
+        },..Default::default()};
+        let mut dialog=Dialog::action(action,3,&r).unwrap();
+        assert_eq!(dialog.view.remember,Some(false));
+        assert_eq!(dialog.submission_action(action),action);
+        dialog.toggle_remember();
+        assert_eq!(dialog.submission_action(action),RadioAction::Wifi(WifiAction::RememberJoin(key)));
+        dialog.toggle_remember();
+        assert_eq!(dialog.submission_action(action),action);
+        r.wifi.capabilities.remember=false;
+        assert!(Dialog::action(action,3,&r).is_none());
+        r.wifi.capabilities.remember=true;
+        r.wifi.networks.as_mut().unwrap()[0].saved=true;
+        assert!(Dialog::action(action,3,&r).is_none());
     }
     #[test]
     fn protected_join_warns_before_active_link_is_disrupted() {

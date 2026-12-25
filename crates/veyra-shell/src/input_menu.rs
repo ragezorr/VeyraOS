@@ -1,6 +1,6 @@
 //! Actual configured keyboard input sources. No native/host keyboard
 //! discovery, flags, guessed active source or synthetic source entries.
-use crate::status_popup_surface::{paint_status_popup_surface, status_popup_text_inks};
+use crate::status_popup_surface::{paint_status_popup_surface,status_popup_text_inks,DARK_MENU_RULE,DARK_MENU_RULE_ALPHA};
 use crate::{
     BarState, Layer, Layout, Rect, bar_input_source_bounds, filled, outlined, rgba, svg_rect,
 };
@@ -267,7 +267,7 @@ pub fn render_input_menu(
             filled(
                 p.pixmap_mut(),
                 &divider,
-                rgba(if dark { 0xe6ebf5 } else { 0x333842 }, 42),
+                if dark { rgba(DARK_MENU_RULE,DARK_MENU_RULE_ALPHA) } else { rgba(0x333842,42) },
                 tf,
             );
         }

@@ -230,7 +230,7 @@ impl App {
                     Sidebar::Desktop => DropFavorite::Desktop,
                     Sidebar::Documents => DropFavorite::Documents,
                     Sidebar::Downloads => DropFavorite::Downloads,
-                    Sidebar::Trash => return None,
+                    Sidebar::Trash | Sidebar::Locations => return None,
                 };
                 DropDestination::ObservedFavorite {
                     parent: directory.clone(),

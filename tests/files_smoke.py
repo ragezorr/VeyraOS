@@ -106,7 +106,9 @@ def main():
                 socket = Path(re.search(r"^VEYRA_WAYLAND_DISPLAY=(.+)$", status, re.M)[1])
                 pointer = Pointer()
                 pointer.focus_outer()
-                pointer.click(*FILES)
+                order = wait_log(compositor, log, "dock native order local.veyra.Files:")
+                files_center = tuple(map(int, re.findall(r"local\.veyra\.Files:(\d+),(\d+)", order)[-1]))
+                pointer.click(*files_center)
                 wait_log(compositor, log, "dock launch local.veyra.Files pid=")
                 wait_log(compositor, log, "client surface mapped 708x413")
                 wait_log(compositor, log, "ready=708x413")
@@ -144,7 +146,7 @@ def main():
                 wait_log(compositor, log, "quicklook=image")
                 assert_image_visible()
                 pointer.key("Escape")
-                pointer.click(482, 61)
+                pointer.click(591, 61)
                 wait_log(compositor, log, "quicklook=image", count=2)
                 pointer.key("Escape")
                 pointer.key("Right")
@@ -161,14 +163,14 @@ def main():
                 wait_log(compositor, log, "quicklook=image", count=3)
                 assert_image_visible(JPEG_INK, 5)
                 pointer.key("Escape")
-                pointer.click(519, 61)
+                pointer.click(663, 61)
                 wait_log(compositor, log, "more=true")
-                pointer.click(450, 122)
+                pointer.click(590, 122)
                 wait_log(compositor, log, "details=metadata")
                 pointer.key("Escape")
-                pointer.click(519, 61)
+                pointer.click(663, 61)
                 wait_log(compositor, log, "more=true", count=2)
-                pointer.click(450, 152)
+                pointer.click(590, 152)
                 wait_log(compositor, log, "search=active")
                 pointer.key("Escape")
 
@@ -184,7 +186,8 @@ def main():
                 else:
                     raise AssertionError(f"Files did not repaint on theme change: {light=} {dark=}")
 
-                pointer.click(*FILES)
+                center = tuple(map(int, re.findall(r"local\.veyra\.Files:(\d+),(\d+)", log.read_text())[-1]))
+                pointer.click(*center)
                 status = wait_log(compositor, log, "dock focus local.veyra.Files")
                 assert status.count("dock launch local.veyra.Files pid=") == 1
                 assert modified_tree(home) == baseline, "real file tree was modified"

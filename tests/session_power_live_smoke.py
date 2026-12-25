@@ -72,6 +72,23 @@ def rgb_run(data,width,height,rgb,n=48):
         if needle*n in line or needle_alt*n in line:return True
     return False
 
+def rgb_run_center(data,width,height,rgb,n=48):
+    """Click inside a measured contiguous opaque marker, not the bounding
+    box of unrelated nearby blue wallpaper pixels. Require exact BGR."""
+    import numpy as np
+    a=np.frombuffer(data,dtype=np.uint8).reshape(height,width,4)
+    bgr=np.array(tuple(reversed(rgb)),dtype=np.uint8)
+    mask=np.all(a[:,:,:3]==bgr,axis=2)
+    runs=[]
+    for y,row in enumerate(mask):
+        edges=np.flatnonzero(np.diff(np.pad(row.astype(np.int8),(1,1))))
+        for x1,x2 in zip(edges[::2],edges[1::2]):
+            if x2-x1>=n:runs.append((int(x2-x1),int((x1+x2)//2),y))
+    if not runs:return None
+    longest=max(r[0] for r in runs);good=[r for r in runs if r[0]>=longest-2]
+    _,x,y=good[len(good)//2]
+    return x,y
+
 
 class Session:
     def __init__(self,a,stage,out,supervised=False):
@@ -251,8 +268,8 @@ class Session:
         self.wait(lambda:'focused' in events.read_text(),'foreign client focused')
         # Discover actual marker center in physical framebuffer, including
         # a resized output and native client decorations.
-        box=self.wait(lambda:color_bbox(self.probe,(0,0,*self.physical),FOREIGN_RGB),'foreign window painted')
-        x=(box[0]+box[2])/2/self.a.scale;y=(box[1]+box[3])/2/self.a.scale
+        point=self.wait(lambda:rgb_run_center(self.frame(),*self.physical,FOREIGN_RGB),'foreign window painted with contiguous marker')
+        x,y=point[0]/self.a.scale,point[1]/self.a.scale
         self.click(x,y);self.ptr.key('F8')
         self.wait(lambda:'received-f8' in events.read_text(),'unlocked real client received key')
         assert 'window-button' in events.read_text(),'unlocked client received pointer click'

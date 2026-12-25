@@ -1,23 +1,29 @@
 [Unit]
+ConditionKernelCommandLine=!veyra.diagnostics=1
 Description=Veyra Live desktop (installer rehearsal only)
 Requires=veyra-seatd.service
-After=veyra-seatd.service systemd-user-sessions.service systemd-udev-settle.service
-Wants=systemd-udev-settle.service
+After=veyra-seatd.service systemd-logind.service systemd-user-sessions.service systemd-udev-settle.service NetworkManager.service
+Wants=systemd-udev-settle.service NetworkManager.service systemd-logind.service bluetooth.service udisks2.service
 Conflicts=getty@tty1.service
+OnFailure=veyra-live-recovery.service
 
 [Service]
 Type=simple
 User=veyra
 Group=veyra
 WorkingDirectory=/home/veyra
-RuntimeDirectory=veyra-live
+PAMName=veyra-local
+RuntimeDirectory=veyra-native-return
 RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=restart
 Environment=HOME=/home/veyra
 Environment=USER=veyra
 Environment=LOGNAME=veyra
 Environment=LANG=en_US.UTF-8
-Environment=XDG_RUNTIME_DIR=/run/veyra-live
-Environment=XDG_SESSION_TYPE=tty
+Environment=XDG_SESSION_TYPE=wayland
+Environment=XDG_SESSION_CLASS=user
+Environment=XDG_SEAT=seat0
+Environment=XDG_VTNR=1
 TTYPath=/dev/tty1
 StandardInput=tty-force
 StandardOutput=journal+console
@@ -27,6 +33,9 @@ TTYVHangup=yes
 TTYVTDisallocate=no
 ExecStart=/usr/local/bin/veyra-live-session
 Restart=no
+SuccessExitStatus=76
+RestartForceExitStatus=76
+RestartSec=1s
 NoNewPrivileges=true
 
 [Install]

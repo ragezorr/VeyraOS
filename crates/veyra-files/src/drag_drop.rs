@@ -1,7 +1,7 @@
 //! Same-window Finder-style drop gestures. Own the gesture; capture identities
 //! before dragging. Files' clipboard and keyboard copy/paste remain independent.
 use super::*;
-use file_operations::{DropDestination, DropFavorite, DropRequest, MAX_COPY_FILES};
+use file_operations::{DropDestination, DropFavorite, DropRequest, MAX_COPY_FILES, favorites::Favorite};
 
 const DRAG_DISTANCE: f64 = 7.0;
 
@@ -20,20 +20,93 @@ struct Gesture {
     sources: Vec<file_operations::Source>,
     active: bool,
     target: Option<(Hit, DropDestination)>,
+    favorites: Option<Vec<Favorite>>,
+    favorite_gap: Option<usize>,
 }
 
+/// Sidebar reordering is an independent modal pointer gesture. It cannot
+/// promote to a protocol file drag or reach the file operation worker.
+struct FavoriteGesture {
+    origin: (f64,f64),
+    pointer: (f64,f64),
+    tab:u64,
+    item:Favorite,
+    observed:Vec<Favorite>,
+    active:bool,
+    gap:Option<usize>,
+}
 #[derive(Default)]
 pub(super) struct DragDrop {
     gesture: Option<Gesture>,
+    favorite: Option<FavoriteGesture>,
 }
 
 impl App {
     pub(super) fn drag_armed(&self) -> bool {
-        self.drag_drop.gesture.is_some()
+        self.drag_drop.gesture.is_some() || self.drag_drop.favorite.is_some()
     }
 
     pub(super) fn drag_active(&self) -> bool {
         self.drag_drop.gesture.as_ref().is_some_and(|g| g.active)
+            || self.drag_drop.favorite.as_ref().is_some_and(|g|g.active)
+    }
+
+    /// Only the most recently highlighted absolute insertion gap is valid.
+    pub(super) fn favorite_drop_gap(&self)->Option<usize>{
+        self.drag_drop.favorite.as_ref().filter(|g|g.active).and_then(|g|g.gap)
+            .or_else(||self.drag_drop.gesture.as_ref().filter(|g|g.active).and_then(|g|g.favorite_gap))
+    }
+
+    fn favorites_drop_current(&self,observed:&[Favorite],point:(f64,f64))->Option<usize>{
+        if self.organizer.favorites.as_ref().is_none_or(|store|store.entries()!=observed){return None;}
+        self.layout().favorite_drop_at(point).map(|(gap,_)|gap).filter(|gap|*gap<=observed.len())
+    }
+
+    /// Let the user wheel through the sidebar while holding a bookmark
+    /// drag. Recompute only the bookmark insertion line after scrolling.
+    /// A normal folder target underneath the stationary pointer must not be
+    /// converted into a physical file move just because the sidebar shifted.
+    pub(super) fn scroll_favorite_drag(&mut self,point:(f64,f64),amount:f64){
+        let active=self.drag_drop.favorite.as_ref().is_some_and(|g|g.active)
+            || self.drag_drop.gesture.as_ref().is_some_and(|g|g.active&&g.favorites.is_some());
+        if !active||!amount.is_finite()||amount==0.{return;}
+        let layout=self.layout();
+        if !layout.sidebar_contains(point){return;}
+        let scroll=(layout.sidebar_scroll()+amount as f32).clamp(0.,layout.sidebar_max_scroll());
+        if scroll==layout.sidebar_scroll(){return;}
+        self.sidebar_scroll=scroll;
+        if let Some(mut favorite)=self.drag_drop.favorite.take(){
+            favorite.pointer=point;
+            favorite.gap=self.favorites_drop_current(&favorite.observed,point);
+            self.drag_drop.favorite=Some(favorite);
+        }else if let Some(mut gesture)=self.drag_drop.gesture.take(){
+            gesture.pointer=point;
+            gesture.favorite_gap=gesture.favorites.as_ref().and_then(|observed|self.favorites_drop_current(observed,point));
+            gesture.target=None;
+            self.drag_drop.gesture=Some(gesture);
+        }
+        self.set_hover(None);self.dirty=true;
+        if self.trace{println!("files favorite drag scroll offset={scroll} gap={:?}",self.favorite_drop_gap());}
+    }
+
+    fn favorite_drag_blocked(&self)->bool{
+        self.session_quit_busy() || self.preview.is_some() || self.more_open || self.context.is_some()
+            || self.inline_name.is_some() || self.organizer.active.is_some() || self.workflows.active.is_some()
+    }
+
+    fn finish_favorite_drag(&mut self,result:Result<(),Outcome>,reorder:bool){
+        let ok=result.is_ok();
+        // A concurrent window may have changed bookmark order. Refresh the
+        // displayed list after refusal; the failed gesture never retries.
+        if !ok{self.organizer.refresh();}
+        self.set_mutation_notice(if ok{"favorite-updated"}else{"favorite-refused"},
+            if ok{if reorder{"Порядок избранного сохранён"}else{"Папка закреплена"}}
+            else{"Избранное изменилось или недоступно"},!ok);
+        if self.trace{println!("files favorite drag-{} outcome={:?}",if reorder{"reorder"}else{"pin"},result);}
+    }
+
+    fn clear_drag_press(&mut self){
+        self.pressed=None;self.pressed_entry=None;self.blank_pressed=false;self.last_click=None;
     }
 
     pub(super) fn drag_target_hit(&self) -> Option<Hit> {
@@ -43,6 +116,9 @@ impl App {
     }
 
     pub(super) fn drag_ghost(&self) -> Option<((f64, f64), view::EntryArtwork, usize)> {
+        if let Some(g)=self.drag_drop.favorite.as_ref().filter(|g|g.active){
+            return Some((g.pointer,view::EntryArtwork::legacy(&g.item.name().to_string_lossy(),true),1));
+        }
         let gesture = self.drag_drop.gesture.as_ref().filter(|g| g.active)?;
         let entry = self
             .browser
@@ -57,8 +133,13 @@ impl App {
     }
 
     pub(super) fn drag_footer(&self) -> Option<view::FooterStatus<'static>> {
+        if let Some(g)=self.drag_drop.favorite.as_ref().filter(|g|g.active){
+            return Some(view::FooterStatus{text:if g.gap.is_some(){"Отпустите для изменения порядка"}else{"Перетащите в Закреплённые"},warn:false});
+        }
         let Some(gesture)=self.drag_drop.gesture.as_ref().filter(|g|g.active) else{return self.wayland_drag.footer();};
-        let (text, warn) = if gesture.target.is_none() {
+        let (text, warn) = if gesture.favorite_gap.is_some(){
+            ("Отпустите для закрепления папки",false)
+        }else if gesture.target.is_none() {
             ("Перетащите в папку", false)
         } else if self.alt {
             ("Отпустите для копирования (Alt)", false)
@@ -70,6 +151,19 @@ impl App {
 
     pub(super) fn arm_drop(&mut self, hit: Option<Hit>, point: (f64, f64), serial:u32) {
         self.drag_drop.gesture = None;
+        self.drag_drop.favorite=None;
+        if let Some(Hit::Favorite(index))=hit{
+            if !self.favorite_drag_blocked() && !self.ctrl && !self.shift && !self.logo
+                && let Some(store)=self.organizer.favorites.as_ref().filter(|s|s.enabled())
+                && let Some(item)=store.entries().get(index)
+            {
+                self.drag_drop.favorite=Some(FavoriteGesture{
+                    origin:point,pointer:point,tab:self.browser.active_tab_id(),item:item.clone(),
+                    observed:store.entries().to_vec(),active:false,gap:None
+                });
+            }
+            return;
+        }
         if self.wayland_drag.busy() || self.browser.in_trash()
             || self.ctrl
             || self.shift
@@ -129,6 +223,12 @@ impl App {
         } else {
             vec![source]
         };
+        // Only one ordinary folder from the bounded home listing can be
+        // pinned. File moves, groups, mounts and virtual views remain disjoint.
+        let favorites=if sources.len()==1 && sources[0].can_copy_folder()
+            && !self.browser.in_storage() && !self.browser.in_trash(){
+            self.organizer.favorites.as_ref().filter(|store|store.enabled()).map(|store|store.entries().to_vec())
+        }else{None};
         self.drag_drop.gesture = Some(Gesture {
             origin: point,
             serial,
@@ -138,6 +238,8 @@ impl App {
             sources,
             active: false,
             target: None,
+            favorites,
+            favorite_gap:None,
         });
     }
 
@@ -158,7 +260,7 @@ impl App {
                     Sidebar::Desktop => DropFavorite::Desktop,
                     Sidebar::Documents => DropFavorite::Documents,
                     Sidebar::Downloads => DropFavorite::Downloads,
-                    Sidebar::Trash => return None,
+                    Sidebar::Trash | Sidebar::Locations => return None,
                 };
                 let current = self.browser.path();
                 let same = match favorite {
@@ -180,6 +282,21 @@ impl App {
     /// True means the event belongs to an active drag; never also dispatch
     /// the ordinary row click or double click.
     pub(super) fn drag_motion(&mut self, hit: Option<Hit>, point: (f64, f64)) -> bool {
+        if let Some(mut favorite)=self.drag_drop.favorite.take(){
+            if !favorite.active && !past_threshold(favorite.origin,point){
+                self.drag_drop.favorite=Some(favorite);return false;
+            }
+            if self.favorite_drag_blocked() || favorite.tab!=self.browser.active_tab_id(){
+                self.clear_drag_press();self.set_hover(None);self.dirty=true;return true;
+            }
+            if !favorite.active{
+                self.clear_drag_press();favorite.active=true;
+                if self.trace{println!("files favorite drag start");}
+            }
+            favorite.pointer=point;
+            favorite.gap=self.favorites_drop_current(&favorite.observed,point);
+            self.set_hover(None);self.drag_drop.favorite=Some(favorite);self.dirty=true;return true;
+        }
         let Some(mut gesture) = self.drag_drop.gesture.take() else {
             return false;
         };
@@ -249,9 +366,14 @@ impl App {
             }
         }
         gesture.pointer = point;
-        gesture.target = self.drop_destination(hit).filter(|(_,target)|{
-            !matches!(target,DropDestination::Child(child) if gesture.sources.iter().any(|s|s==child))
-        });
+        gesture.favorite_gap=gesture.favorites.as_ref().and_then(|observed|self.favorites_drop_current(observed,point));
+        // Sidebar bookmark targets must never reach DropFiles, even when an
+        // older normal file destination was highlighted during this gesture.
+        gesture.target=if gesture.favorite_gap.is_some() {None}else{
+            self.drop_destination(hit).filter(|(_,target)|{
+                !matches!(target,DropDestination::Child(child) if gesture.sources.iter().any(|s|s==child))
+            })
+        };
         self.set_hover(gesture.target.as_ref().map(|(hit, _)| *hit));
         self.drag_drop.gesture = Some(gesture);
         self.dirty = true;
@@ -260,7 +382,17 @@ impl App {
 
     /// Drop only on the same verified target highlighted on the most recent
     /// pointer move. Invalid releases are cancelled, not interpreted as clicks.
-    pub(super) fn release_drop(&mut self, hit: Option<Hit>) -> bool {
+    pub(super) fn release_drop(&mut self, hit: Option<Hit>,point:(f64,f64)) -> bool {
+        if let Some(favorite)=self.drag_drop.favorite.take(){
+            if !favorite.active{return false;}
+            self.clear_drag_press();self.set_hover(None);self.dirty=true;
+            if self.favorite_drag_blocked() || favorite.tab!=self.browser.active_tab_id(){return true;}
+            let Some(gap)=favorite.gap.filter(|g|self.favorites_drop_current(&favorite.observed,point)==Some(*g))else{return true;};
+            let result=self.organizer.favorites.as_mut().ok_or(Outcome::Refused)
+                .and_then(|store|store.reorder_observed(&favorite.item,&favorite.observed,gap));
+            self.finish_favorite_drag(result,true);
+            return true;
+        }
         let Some(gesture) = self.drag_drop.gesture.take() else {
             return false;
         };
@@ -284,6 +416,18 @@ impl App {
             || self.more_open
             || self.context.is_some()
         {
+            return true;
+        }
+        if let Some(gap)=gesture.favorite_gap {
+            // Drop only on the exact last painted gap. Never use a stale
+            // row index or fall back to moving the object on refusal.
+            let result=gesture.favorites.as_ref().ok_or(Outcome::Refused).and_then(|observed|{
+                if self.favorites_drop_current(observed,point)!=Some(gap){return Err(Outcome::SourceChanged);}
+                let [source]=gesture.sources.as_slice() else{return Err(Outcome::Refused);};
+                self.organizer.favorites.as_mut().ok_or(Outcome::Refused)
+                    .and_then(|store|store.pin_at_observed(&gesture.from,source,observed,gap))
+            });
+            self.finish_favorite_drag(result,false);
             return true;
         }
         let Some((_, destination)) = target else {
@@ -315,6 +459,12 @@ impl App {
     }
 
     pub(super) fn cancel_drop(&mut self) {
+        if let Some(favorite)=self.drag_drop.favorite.take(){
+            if favorite.active{
+                self.clear_drag_press();self.set_hover(None);self.dirty=true;
+                if self.trace{println!("files favorite drag cancelled");}
+            }
+        }
         if let Some(gesture) = self.drag_drop.gesture.take() {
             if gesture.active {
                 self.pressed = None;

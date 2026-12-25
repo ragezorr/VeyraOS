@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# Sourced only by native Live/installed launchers. No root calls, no setters.
+# The account's real logind runtime is also the broker's fixed wpctl path.
+veyra_start_desktop_services() {
+    local uid session facts
+    # Set the desktop identity consistently in Live, passwordless, and
+    # greetd-started sessions; callers remain native launchers only.
+    export XDG_CURRENT_DESKTOP=Veyra XDG_SESSION_DESKTOP=Veyra XDG_SESSION_TYPE=wayland
+    uid=$(id -u)
+    session=${XDG_SESSION_ID:-}
+    if [[ -z "$session" || "$XDG_RUNTIME_DIR" != "/run/user/$uid" || ! -O "$XDG_RUNTIME_DIR" ]]; then
+        echo VEYRA_NATIVE_SESSION=unavailable
+        echo VEYRA_NATIVE_AUDIO=unavailable
+        echo VEYRA_NATIVE_BLUETOOTH_SERVICE=unavailable
+        return 0
+    fi
+    # Active local VT is required for the existing logind backlight adapter.
+    if facts=$(timeout 3 loginctl show-session "$session" -p Active -p Remote -p Seat -p VTNr -p User 2>/dev/null) &&
+        grep -Fxq Active=yes <<<"$facts" && grep -Fxq Remote=no <<<"$facts" &&
+        grep -Fxq Seat=seat0 <<<"$facts" && grep -Fxq VTNr=1 <<<"$facts" &&
+        grep -Fxq "User=$uid" <<<"$facts"; then
+        echo VEYRA_NATIVE_SESSION=ready
+    else
+        echo VEYRA_NATIVE_SESSION=unavailable
+    fi
+    export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+    # Audio hardware is optional. Do not hold the desktop/installer behind
+    # an absent endpoint; start the ordinary user services asynchronously.
+    veyra_start_audio_async </dev/null &
+    veyra_probe_bluetooth_async </dev/null &
+}
+# This is only a daemon availability diagnostic, not a hardware guarantee,
+# scan, power toggle, or pairing. Missing hardware never blocks the desktop.
+veyra_probe_bluetooth_async() {
+    local tries
+    for tries in {1..12}; do
+        if timeout 1 systemctl is-active --quiet bluetooth.service 2>/dev/null &&
+           timeout 1 /usr/bin/busctl --system --no-pager call org.freedesktop.DBus \
+                /org/freedesktop/DBus org.freedesktop.DBus NameHasOwner s org.bluez 2>/dev/null | grep -Fxq 'b true'; then
+            echo VEYRA_NATIVE_BLUETOOTH_SERVICE=ready
+            return 0
+        fi
+        sleep .25
+    done
+    echo VEYRA_NATIVE_BLUETOOTH_SERVICE=unavailable
+    return 0
+}
+veyra_start_audio_async() {
+    local tries
+    # Wait for the normal user manager; start only per-user multimedia units.
+    for tries in {1..20}; do
+        [[ -S "$XDG_RUNTIME_DIR/bus" ]] && break
+        sleep .2
+    done
+    if timeout 5 systemctl --user start --no-block pipewire.service wireplumber.service pipewire-pulse.service >/dev/null 2>&1; then
+        for tries in {1..20}; do
+            if timeout 1 /usr/bin/wpctl status >/dev/null 2>&1; then
+                echo VEYRA_NATIVE_AUDIO=ready
+                # A real sink, not just a running server. No names or levels logged.
+                for tries in {1..20}; do
+                    if timeout 1 /usr/bin/wpctl get-volume @DEFAULT_AUDIO_SINK@ >/dev/null 2>&1; then
+                        echo VEYRA_NATIVE_AUDIO_SINK=ready
+                        return 0
+                    fi
+                    sleep .2
+                done
+                echo VEYRA_NATIVE_AUDIO_SINK=unavailable
+                return 0
+            fi
+            sleep .2
+        done
+    fi
+    echo VEYRA_NATIVE_AUDIO=unavailable
+    return 0
+}

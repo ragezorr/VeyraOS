@@ -56,6 +56,8 @@ pub struct WifiCapabilities {
     pub power: bool,
     pub scan: bool,
     pub join: bool,
+    /// New user-scoped persistent profile permitted by installed-native authority.
+    pub remember: bool,
     pub disconnect: bool,
 }
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -105,6 +107,7 @@ pub enum WifiAction {
     Power(bool),
     Scan,
     Join(NetworkKey),
+    RememberJoin(NetworkKey),
     Disconnect,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -132,9 +135,10 @@ pub enum RadioKind {
     BluetoothPair,
     BluetoothConnect,
     BluetoothDisconnect,
+    WifiRememberJoin,
 }
 impl RadioKind {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::WifiPower,
         Self::WifiScan,
         Self::WifiJoin,
@@ -144,12 +148,14 @@ impl RadioKind {
         Self::BluetoothPair,
         Self::BluetoothConnect,
         Self::BluetoothDisconnect,
+        Self::WifiRememberJoin,
     ];
     pub const fn name(self) -> &'static str {
         match self {
             Self::WifiPower => "wifi-power",
             Self::WifiScan => "wifi-scan",
             Self::WifiJoin => "wifi-join",
+            Self::WifiRememberJoin => "wifi-remember-join",
             Self::WifiDisconnect => "wifi-disconnect",
             Self::BluetoothPower => "bluetooth-power",
             Self::BluetoothScan => "bluetooth-scan",
@@ -168,6 +174,7 @@ impl RadioAction {
             Self::Wifi(WifiAction::Power(_)) => RadioKind::WifiPower,
             Self::Wifi(WifiAction::Scan) => RadioKind::WifiScan,
             Self::Wifi(WifiAction::Join(_)) => RadioKind::WifiJoin,
+            Self::Wifi(WifiAction::RememberJoin(_)) => RadioKind::WifiRememberJoin,
             Self::Wifi(WifiAction::Disconnect) => RadioKind::WifiDisconnect,
             Self::Bluetooth(BluetoothAction::Power(_)) => RadioKind::BluetoothPower,
             Self::Bluetooth(BluetoothAction::Scan) => RadioKind::BluetoothScan,
@@ -187,11 +194,13 @@ impl RadioAction {
                 wifi.capabilities.power && wifi.enabled.is_some_and(|actual| actual != v)
             }
             Self::Wifi(WifiAction::Scan) => wifi.capabilities.scan && wifi.enabled == Some(true),
-            Self::Wifi(WifiAction::Join(k)) => {
+            Self::Wifi(WifiAction::Join(k) | WifiAction::RememberJoin(k)) => {
+                let remember = matches!(self, Self::Wifi(WifiAction::RememberJoin(_)));
                 wifi.capabilities.join
+                    && (!remember || wifi.capabilities.remember)
                     && wifi.enabled == Some(true)
                     && wifi.networks.as_ref().is_some_and(|rows| {
-                        rows.iter().any(|d| d.key == k && d.joinable && !d.active)
+                        rows.iter().any(|d| d.key == k && d.joinable && !d.active && (!remember || !d.saved))
                     })
             }
             Self::Wifi(WifiAction::Disconnect) => {
@@ -232,6 +241,7 @@ impl RadioAction {
     pub fn requires_confirmation(self, radio: &RadioSnapshot) -> bool {
         match self {
             Self::Wifi(WifiAction::Power(false) | WifiAction::Disconnect) => true,
+            Self::Wifi(WifiAction::RememberJoin(_)) => true,
             Self::Wifi(WifiAction::Join(_)) => {
                 radio.wifi.current.is_some()
                     || matches!(
@@ -248,14 +258,15 @@ impl RadioAction {
         }
     }
     pub fn requires_secret(self, radio: &RadioSnapshot) -> bool {
-        matches!(self,Self::Wifi(WifiAction::Join(k)) if radio.wifi.networks.as_ref().is_some_and(|rows|rows.iter().any(|d|d.key==k&&d.security==WifiSecurity::Personal&&!d.saved)))
+        matches!(self,Self::Wifi(WifiAction::Join(k) | WifiAction::RememberJoin(k)) if radio.wifi.networks.as_ref().is_some_and(|rows|rows.iter().any(|d|d.key==k&&d.security==WifiSecurity::Personal&&!d.saved)))
     }
     pub fn confirmed(self, radio: &RadioSnapshot) -> bool {
         match self {
             Self::Wifi(WifiAction::Power(v)) => radio.wifi.enabled == Some(v),
             Self::Wifi(WifiAction::Scan) => radio.wifi.networks.is_some(), // backend must confirm scan freshness
-            Self::Wifi(WifiAction::Join(k)) => {
+            Self::Wifi(WifiAction::Join(k) | WifiAction::RememberJoin(k)) => {
                 radio.wifi.current == Some(k) && radio.wifi.state == RadioState::Connected
+                    && (!matches!(self, Self::Wifi(WifiAction::RememberJoin(_))) || radio.wifi.networks.as_ref().is_some_and(|rows| rows.iter().any(|row| row.key == k && row.saved)))
             }
             Self::Wifi(WifiAction::Disconnect) => {
                 radio.wifi.current.is_none() && radio.wifi.state == RadioState::Disconnected

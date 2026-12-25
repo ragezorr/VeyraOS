@@ -449,10 +449,12 @@ impl App {
         }
         self.system_clip.owner = None;
         self.local_cut = false;
+        self.cross_clipboard = None;
     }
     /// A completed subset of our own local move may leave a remainder. Do not
     /// take another owner's selection or publish from an unfocused surface.
     pub(super) fn refresh_remaining_file_offer(&mut self) {
+        self.cross_clipboard = None;
         if !self.system_clip.nested {
             return;
         }
@@ -469,6 +471,7 @@ impl App {
             self.system_clip.owner = None;
             self.local_cut = false;
             self.clipboard = None;
+            self.cross_clipboard = None;
             if self.trace {
                 println!(
                     "files system-clipboard remainder=discarded focused={} serial={}",
@@ -524,6 +527,7 @@ impl App {
         }
     }
     pub(super) fn paste_intent(&mut self, moving: bool) {
+        if self.try_cross_copy(moving) { return; }
         if self.system_clip.has_offer() {
             if moving
                 || !self.focused
@@ -553,6 +557,7 @@ impl App {
             return false;
         }
         self.local_cut = cut;
+        self.remember_cross_clipboard(&clip, cut);
         self.clipboard = Some(clip);
         if shared && self.trace {
             println!(
@@ -660,6 +665,7 @@ impl DataSourceHandler for App {
             self.system_clip.owner = None;
             self.local_cut = false;
             self.clipboard = None;
+            self.cross_clipboard = None;
             self.dirty = true;
             if self.trace {
                 println!("files system-clipboard owner=cancelled");

@@ -17,6 +17,14 @@ pub struct FileContext {
     pub trash_enabled: bool,
     pub multi_selection: bool,
     pub batch_copy: bool,
+    pub batch_rename_enabled: bool,
+    pub recursive_search_enabled: bool,
+    pub empty_trash_enabled: bool,
+    pub tags_enabled: bool,
+    pub open_with_enabled:bool,
+    pub tag_mask:u8,
+    pub tag_mixed_mask:u8,
+    pub favorite_enabled: bool,
     pub anchor: (f64, f64),
     pub hovered: Option<FileContextMenuItem>,
     pub pressed: Option<FileContextMenuItem>,
@@ -44,6 +52,12 @@ impl FileContext {
                 trash_enabled: self.trash_enabled,
                 multi_selection: self.multi_selection,
                 batch_copy: self.batch_copy,
+                batch_rename_enabled: self.batch_rename_enabled,
+                recursive_search_enabled: self.recursive_search_enabled,
+                empty_trash_enabled: self.empty_trash_enabled,
+                tags_enabled: self.tags_enabled,
+                open_with_enabled:self.open_with_enabled,
+                favorite_enabled: self.favorite_enabled,
             },
         )
     }
@@ -204,6 +218,39 @@ fn over_window(image: &mut Pixmap, layer: &Layer, scale: u32) {
     }
 }
 
+pub(crate) fn blur_menu_surface(image:&mut Pixmap,tile:ControlGlassTile,scale:u32,dark:bool,cache:&mut ContextBackdrop)->bool {
+    let (w,h)=(image.width() as usize,image.height() as usize);
+    let Some(rect)=aperture(tile,scale,w,h) else{return false};
+    let optics = file_context_menu_optics(dark);
+    let radii = box_radii(optics.blur_px * scale as f32);
+    let crop = padded(rect, radii.iter().sum(), w, h);
+    cache.prepare(image, crop, radii);
+    for y in rect.y..rect.y + rect.h {
+        for x in rect.x..rect.x + rect.w {
+            let amount = mask(tile, x, y, scale);
+            if amount <= 0. {
+                continue;
+            }
+            let i = ((y - crop.y) * crop.w + x - crop.x) * 3;
+            let color = &cache.blurred_rgb[i..i + 3];
+            let luma = 0.213 * f32::from(color[0])
+                + 0.715 * f32::from(color[1])
+                + 0.072 * f32::from(color[2]);
+            let old = &mut image.data_mut()[(y * w + x) * 4..][..4];
+            let alpha = f32::from(old[3]) / 255.;
+            for c in 0..3 {
+                let adjusted = ((luma + (f32::from(color[c]) - luma) * optics.saturation)
+                    * optics.brightness)
+                    .clamp(0., 255.)
+                    * alpha;
+                old[c] =
+                    (f32::from(old[c]) + (adjusted - f32::from(old[c])) * amount).round() as u8;
+            }
+        }
+    }
+    true
+}
+
 pub fn render(
     image: &mut Pixmap,
     size: (u32, u32),
@@ -232,38 +279,20 @@ pub fn render(
             trash_enabled: menu.trash_enabled,
             multi_selection: menu.multi_selection,
             batch_copy: menu.batch_copy,
+            batch_rename_enabled: menu.batch_rename_enabled,
+            recursive_search_enabled: menu.recursive_search_enabled,
+            empty_trash_enabled: menu.empty_trash_enabled,
+            tags_enabled: menu.tags_enabled,
+            open_with_enabled:menu.open_with_enabled,
+            tag_mask:menu.tag_mask,
+            tag_mixed_mask:menu.tag_mixed_mask,
+            favorite_enabled: menu.favorite_enabled,
         },
     ) else {
         return;
     };
-    if let Some((tile, rect)) = region {
-        let optics = file_context_menu_optics(dark);
-        let radii = box_radii(optics.blur_px * scale as f32);
-        let crop = padded(rect, radii.iter().sum(), w, h);
-        cache.prepare(image, crop, radii);
-        for y in rect.y..rect.y + rect.h {
-            for x in rect.x..rect.x + rect.w {
-                let amount = mask(tile, x, y, scale);
-                if amount <= 0. {
-                    continue;
-                }
-                let i = ((y - crop.y) * crop.w + x - crop.x) * 3;
-                let color = &cache.blurred_rgb[i..i + 3];
-                let luma = 0.213 * f32::from(color[0])
-                    + 0.715 * f32::from(color[1])
-                    + 0.072 * f32::from(color[2]);
-                let old = &mut image.data_mut()[(y * w + x) * 4..][..4];
-                let alpha = f32::from(old[3]) / 255.;
-                for c in 0..3 {
-                    let adjusted = ((luma + (f32::from(color[c]) - luma) * optics.saturation)
-                        * optics.brightness)
-                        .clamp(0., 255.)
-                        * alpha;
-                    old[c] =
-                        (f32::from(old[c]) + (adjusted - f32::from(old[c])) * amount).round() as u8;
-                }
-            }
-        }
+    if let Some((tile,_)) = region {
+        blur_menu_surface(image,tile,scale,dark,cache);
     }
     over_window(image, &layer, scale);
 }
@@ -304,6 +333,13 @@ mod tests {
             trash_enabled: false,
             multi_selection: false,
             batch_copy: false,
+            batch_rename_enabled: false,
+            recursive_search_enabled: false,
+            empty_trash_enabled: false,
+            tags_enabled: false,
+            open_with_enabled:false,
+            tag_mask:0,tag_mixed_mask:0,
+            favorite_enabled: false,
             anchor: (155., 130.),
             hovered: None,
             pressed: None,
@@ -311,7 +347,8 @@ mod tests {
         render(&mut frame, size, 1, true, &fonts, context, &mut cache);
         let at = |p: &Pixmap, x, y| p.pixel(x, y).unwrap().red();
         assert_eq!(at(&frame, 50, 150), at(&original, 50, 150));
-        assert!(at(&frame, 199, 165).abs_diff(at(&frame, 200, 165)) < 25);
+        let sample_y=(context.bounds(size).unwrap().y+49) as u32; // empty padding under Preview
+        assert!(at(&frame, 199, sample_y).abs_diff(at(&frame, 200, sample_y)) < 25);
         let key = cache.key.unwrap();
         let start = cache.blurred_rgb.as_ptr();
         context.hovered = Some(FileContextMenuItem::Preview);

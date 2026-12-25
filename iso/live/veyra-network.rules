@@ -1,0 +1,16 @@
+// Live-only. The locked user belongs to an active local logind seat.
+// Never grant privileges to a nested desktop on the host.
+polkit.addRule(function(action, subject) {
+    if (subject.user !== "veyra" ||
+        subject.local !== true || subject.active !== true ||
+        subject.seat !== "seat0" || !subject.session) {
+        return;
+    }
+    switch (action.id) {
+        case "org.freedesktop.NetworkManager.enable-disable-wifi":
+        case "org.freedesktop.NetworkManager.wifi.scan":
+        case "org.freedesktop.NetworkManager.network-control":
+        case "org.freedesktop.NetworkManager.settings.modify.system":
+            return polkit.Result.YES;
+    }
+});

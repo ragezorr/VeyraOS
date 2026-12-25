@@ -1,15 +1,22 @@
 [Unit]
+ConditionKernelCommandLine=!veyra.diagnostics=1
 Description=Veyra offline installation worker
 After=systemd-udev-settle.service
 Wants=systemd-udev-settle.service
 Before=veyra-live.service
 [Service]
-Type=simple
+Type=notify
+NotifyAccess=main
+TimeoutStartSec=30s
+StandardOutput=journal+console
+StandardError=journal+console
 ExecStart=/usr/bin/python /opt/veyra/veyra-install-worker.py
 RuntimeDirectory=veyra-install
 RuntimeDirectoryMode=0755
 PrivateMounts=yes
 ProtectKernelTunables=yes
+# The installer can create a new EFI entry without changing BootOrder.
+ReadWritePaths=-/sys/firmware/efi/efivars
 ProtectKernelLogs=yes
 ProtectControlGroups=yes
 RestrictAddressFamilies=AF_UNIX AF_NETLINK

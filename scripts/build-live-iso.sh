@@ -36,16 +36,18 @@ Server = https://geo.mirror.pkgbuild.com/$repo/os/$arch
 [extra]
 Server = https://geo.mirror.pkgbuild.com/$repo/os/$arch
 CONF
-mkdir -p "$profile/efiboot/loader/entries"
-cp "$releng/efiboot/loader/entries/01-archiso-linux.conf" "$profile/efiboot/loader/entries/01-veyra.conf"
-sed -i 's/^title.*/title VeyraOS Live (offline installer development)/; s/^options.*/& console=tty1 console=ttyS0,115200n8/' "$profile/efiboot/loader/entries/01-veyra.conf"
-printf 'default 01-veyra.conf\ntimeout 0\neditor no\n' >"$profile/efiboot/loader/loader.conf"
+python scripts/prepare-live-boot.py "$releng/efiboot/loader/entries/01-archiso-linux.conf" "$profile/efiboot/loader"
 cp "$releng/airootfs/etc/mkinitcpio.conf.d/archiso.conf" "$root/etc/mkinitcpio.conf.d/"
+sed -i 's/HOOKS=(base udev /HOOKS=(base udev plymouth /' "$root/etc/mkinitcpio.conf.d/archiso.conf"
+grep -q 'HOOKS=(base udev plymouth ' "$root/etc/mkinitcpio.conf.d/archiso.conf"
+bash scripts/install-boot-theme.sh "$root" "$bins/veyra-installer"
 # Locked system accounts; no root autologin, no SSH service, no sudo group.
 printf 'root:x:0:0:root:/root:/usr/bin/bash\nveyra:x:1000:1000:Veyra Live:/home/veyra:/usr/bin/bash\n' >"$root/etc/passwd"
 printf 'root:x:0:\nveyra:x:1000:\n' >"$root/etc/group"
-printf 'root:!:0:0:99999:7:::\nveyra:!:0:0:99999:7:::\n' >"$root/etc/shadow"
+printf 'root:!:0:0:99999:7:::\nveyra:!:1:0:99999:7:::\n' >"$root/etc/shadow"
 printf 'veyra-live\n' >"$root/etc/hostname"
+install -d -m 0755 "$root/etc/veyra"
+printf 'live:veyra\n' >"$root/etc/veyra/native-session"
 printf 'LANG=en_US.UTF-8\n' >"$root/etc/locale.conf"
 printf 'en_US.UTF-8 UTF-8\nru_RU.UTF-8 UTF-8\nuk_UA.UTF-8 UTF-8\n' >"$root/etc/locale.gen"
 cat >"$root/etc/pacman.d/hooks/90-veyra-locales.hook" <<'HOOK'
@@ -65,12 +67,22 @@ ln -s /dev/null "$root/etc/systemd/system-generators/systemd-gpt-auto-generator"
 ln -s /dev/null "$root/etc/systemd/system/systemd-firstboot.service"
 ln -s /usr/share/zoneinfo/Etc/UTC "$root/etc/localtime"
 ln -s /dev/null "$root/etc/systemd/system/getty@tty1.service"
-install -m 0644 iso/live/veyra-install-worker.service iso/live/veyra-seatd.service iso/live/veyra-live.service "$root/etc/systemd/system/"
+install -m 0644 iso/live/veyra-install-worker.service iso/live/veyra-seatd.service iso/live/veyra-live.service iso/live/veyra-live-recovery.service iso/live/veyra-live-diagnostics.service "$root/etc/systemd/system/"
 install -m 0644 iso/live/veyra-install-worker.py "$root/opt/veyra/"
-for name in veyra-seatd veyra-live veyra-install-worker; do
+# Permit only the locked Live desktop service to manage its temporary network.
+install -Dm0644 iso/live/veyra-network.rules "$root/etc/polkit-1/rules.d/49-veyra-live-network.rules"
+ln -s /usr/lib/systemd/system/NetworkManager.service "$root/etc/systemd/system/multi-user.target.wants/NetworkManager.service"
+# Settings deliberately uses no-auto-start BlueZ calls; bring bluetoothd
+# up on the Live system as an optional service just like the installed OS.
+ln -s /usr/lib/systemd/system/bluetooth.service "$root/etc/systemd/system/multi-user.target.wants/bluetooth.service"
+ln -s /usr/lib/systemd/system/bluetooth.service "$root/etc/systemd/system/dbus-org.bluez.service"
+ln -s /usr/lib/systemd/system/udisks2.service "$root/etc/systemd/system/multi-user.target.wants/udisks2.service"
+for name in veyra-seatd veyra-live veyra-install-worker veyra-live-diagnostics; do
   ln -s "../$name.service" "$root/etc/systemd/system/multi-user.target.wants/$name.service"
 done
-install -m 0755 iso/live/veyra-live-session "$root/usr/local/bin/"
+install -m 0755 iso/live/veyra-live-session iso/live/veyra-live-recovery "$root/usr/local/bin/"
+install -Dm0644 iso/common/veyra-local.pam "$root/etc/pam.d/veyra-local"
+install -Dm0644 iso/common/veyra-desktop-services "$root/opt/veyra/veyra-desktop-services"
 for name in veyra-compositor veyra-installer veyra-files veyra-settings veyra-monitor veyra-notes; do
   [[ -f "$bins/$name" && ! -L "$bins/$name" ]] || exit 1
   install -m 0755 "$bins/$name" "$root/opt/veyra/bin/$name"
@@ -83,10 +95,23 @@ install -Dm0644 crates/veyra-ui/assets/monitor-colloid/LICENSE "$root/opt/veyra/
 install -Dm0644 crates/veyra-ui/assets/monitor-colloid/utilities-system-monitor.svg "$root/opt/veyra/licenses/Monitor-Colloid-source.svg"
 printf 'VeyraOS Live offline installer development. Verify in VM before hardware.\nSource commit: %s\n' "$(git -c safe.directory="$repo" rev-parse HEAD)" >"$root/opt/veyra/LIVE-PREVIEW.txt"
 mkarchiso -v -w "$out/work" -o "$out/dist" "$profile"
+# The media-check entry must never be advertised without its real Archiso
+# self-test manifest in the completed image (not just the payload hash).
+iso_file=$(find "$out/dist" -maxdepth 1 -type f -name '*.iso' -print -quit)
+test -n "$iso_file"
+xorriso -osirrox on -indev "$iso_file" -extract /veyra/x86_64/airootfs.sha512 "$out/airootfs.sha512"
+test -s "$out/airootfs.sha512"
+xorriso -osirrox on -indev "$iso_file" -extract /veyra/boot/x86_64/initramfs-linux.img "$out/boot-initramfs.img"
+lsinitcpio -l "$out/boot-initramfs.img" > "$out/boot-initramfs-contents.txt"
+grep -Fq 'usr/share/plymouth/themes/veyra/veyra.script' "$out/boot-initramfs-contents.txt"
+rm -- "$out/boot-initramfs.img"
 cp "$root/opt/veyra/install-payload/installed-package-versions.txt" "$out/dist/"
 (cd "$out/dist"; sha256sum ./*.iso installed-package-versions.txt >SHA256SUMS)
 # Record actual package list exposed by the official Archiso build.
 if [[ -f "$out/work/iso/veyra/pkglist.x86_64.txt" ]]; then
  cp "$out/work/iso/veyra/pkglist.x86_64.txt" "$out/dist/"
+ for pkg in networkmanager bluez bluez-utils udisks2 pipewire pipewire-pulse wireplumber dbus dbus-broker-units glib2 shared-mime-info mousepad ristretto zathura zathura-pdf-poppler file-roller mpv zip unzip 7zip; do
+   grep -Eq "^${pkg}[[:space:]]" "$out/dist/pkglist.x86_64.txt"
+ done
 fi
 ls -lh "$out/dist"

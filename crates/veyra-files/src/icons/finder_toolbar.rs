@@ -12,6 +12,11 @@ pub enum Glyph {
     More,
     List,
     Grid,
+    Column,
+    Gallery,
+    Sort,
+    Tag,
+    ChevronDown,
 }
 
 /// Draw the complete 24×24 source SVG into a centered square viewport.
@@ -109,6 +114,41 @@ pub fn draw(
                     outline(px, &rounded(x, y, 7., 7., 1.));
                 }
             }
+        }
+        Glyph::Column => {
+            outline(px, &rounded(3., 4., 18., 16., 2.));
+            outline(px, &path(|p| {
+                for x in [9., 15.] { p.move_to(x, 4.); p.line_to(x, 20.); }
+            }));
+        }
+        Glyph::Gallery => {
+            outline(px, &rounded(3., 4., 18., 11., 1.7));
+            for x in [3., 10., 17.] {
+                outline(px, &rounded(x, 18., 4., 3., 0.6));
+            }
+        }
+        Glyph::Sort => {
+            // Arrange / Group: two actual groups, with a header above each.
+            // Same monochrome stroke and optical viewport as the view icons.
+            outline(px, &path(|p| {
+                for y in [3.5, 14.] { p.move_to(2.5, y); p.line_to(21.5, y); }
+            }));
+            for y in [6.5, 17.] {
+                for x in [3., 10., 17.] {
+                    outline(px, &rounded(x, y, 4., 4., 0.8));
+                }
+            }
+        }
+        Glyph::ChevronDown => {
+            outline(px,&path(|p|{p.move_to(5.,9.);p.line_to(12.,16.);p.line_to(19.,9.);}));
+        }
+        Glyph::Tag => {
+            outline(px, &path(|p| {
+                p.move_to(3., 12.); p.line_to(12., 3.); p.line_to(20., 3.);
+                p.line_to(21., 4.); p.line_to(21., 12.); p.line_to(12., 21.);
+                p.close();
+            }));
+            fill(px, &circle(16.5, 7.5, 1.4), c, t);
         }
     }
 }

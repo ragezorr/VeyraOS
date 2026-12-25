@@ -378,6 +378,16 @@ pub fn known_folder_role(path: &Path) -> FolderRole {
     roles().role(path)
 }
 
+/// Native Files may opt into the same verified exact XDG role map even
+/// without the optional Colloid art pack. Existing themed callers retain
+/// their original gate; this API never classifies an arbitrary basename.
+pub fn native_known_folder_role(path: &Path) -> FolderRole {
+    if !path.is_absolute() {
+        return FolderRole::Generic;
+    }
+    roles().role(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

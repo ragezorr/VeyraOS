@@ -1,9 +1,11 @@
 //! The nested Veyra shell's layout and CPU artwork. No process spawning,
 //! graphics device access, compositor state, socket handling or host settings.
 mod lock_screen;
-pub use lock_screen::{
+pub mod secure_power_menu;
+pub mod glass_material;
+pub use lock_screen::{LoginLanguage,
     LockScreenView, SessionAction, SessionAuthFeedback, SessionAuthMode, SessionAuthView,
-    SessionScreen, render_lock_screen, session_primary_button, session_password_field,
+    SessionScreen, render_lock_screen, session_primary_button, session_password_field, session_submit_button, session_password_help_available,
 };
 mod arrange_menu;
 pub use arrange_menu::{ArrangeCell, ArrangeMenu, paint_arrange_menu};
@@ -1251,6 +1253,7 @@ pub struct BarState<'a> {
 
 #[path = "menubar.rs"]
 mod menubar;
+pub use menubar::{secure_power_cell,paint_secure_power_status};
 pub use menubar::{
     APP_MENU_KINDS, StatusPopup, app_menu_slot, bar_app_menu_anchors, bar_battery_bounds,
     bar_clock_bounds, bar_control_bounds, bar_file_menu_bounds, bar_input_source_bounds, bar_spotlight_bounds,
@@ -1920,7 +1923,7 @@ fn paint_tip(
     let y = tip.top - layer_y as f32;
     let tf = Transform::from_scale(scale as f32, scale as f32);
     let (background, alpha, edge, edge_alpha, ink) = if dark {
-        (0x35313d, 219, 0xf6e9ff, 71, 0xf1f5fa)
+        (0x252a33, 219, 0xa5adb9, 48, 0xf4f5f7)
     } else {
         (0xebeaf5, 191, 0xfffdfc, 148, 0x28252a)
     };
@@ -1928,7 +1931,7 @@ fn paint_tip(
     filled(
         im,
         &bubble_path(x, y + 1., tip.width, tip.tail)?,
-        rgba(0x161225, 40),
+        rgba(if dark {0x101319} else {0x161225},40),
         tf,
     );
     filled(im, &body, rgba(background, alpha), tf);

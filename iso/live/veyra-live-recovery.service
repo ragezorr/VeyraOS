@@ -1,0 +1,32 @@
+[Unit]
+ConditionKernelCommandLine=!veyra.diagnostics=1
+Description=Veyra Live unprivileged hardware diagnosis
+After=veyra-live.service veyra-seatd.service systemd-user-sessions.service
+Wants=veyra-seatd.service
+Conflicts=getty@tty1.service
+[Service]
+Type=simple
+User=veyra
+Group=veyra
+WorkingDirectory=/home/veyra
+PAMName=veyra-local
+RuntimeDirectory=veyra-native-return
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=restart
+Environment=HOME=/home/veyra
+Environment=XDG_SESSION_TYPE=tty
+Environment=XDG_SESSION_CLASS=user
+Environment=XDG_SEAT=seat0
+Environment=XDG_VTNR=1
+TTYPath=/dev/tty1
+StandardInput=tty-force
+StandardOutput=tty
+StandardError=tty
+TTYReset=yes
+TTYVHangup=yes
+ExecStart=/usr/local/bin/veyra-live-recovery
+Restart=on-failure
+SuccessExitStatus=76
+RestartForceExitStatus=76
+RestartSec=2s
+NoNewPrivileges=true

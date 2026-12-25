@@ -25,11 +25,21 @@ def run(args):
         target=out/"new-target.qcow2"
         witnessraw=out/"witness-source.raw"
         witness=out/"protected-witness.qcow2"
-        subprocess.run(["qemu-img","create","-f","qcow2",str(target),"24G"],check=True)
+        if args.legacy_install2:
+            subprocess.run(["qemu-img","create","-f","qcow2",str(target),"24G"],check=True)
+        else:
+            targetraw=out/"selected-existing.raw"
+            with targetraw.open("xb") as f:
+                f.truncate(24*1024**3)
+                f.seek(4*1024**2);f.write(b"OLD TARGET DATA"*512)
+            subprocess.run(["sfdisk","--no-reread","--no-tell-kernel",str(targetraw)],
+                input=b"label: gpt\nstart=2048,size=65536,type=linux\n",check=True)
+            subprocess.run(["qemu-img","convert","-f","raw","-O","qcow2",str(targetraw),str(target)],check=True)
+            targetraw.unlink()
         with witnessraw.open("xb") as f:
             f.truncate(24*1024**3)
             f.seek(4*1024**2);f.write(b"VEYRA PROTECTED WITNESS"*512)
-        # A real existing GPT excludes an otherwise large writable disk.
+        # Another eligible existing GPT is a witness: it must remain unchanged.
         subprocess.run(["sfdisk","--no-reread","--no-tell-kernel",str(witnessraw)],
             input=b"label: gpt\nstart=2048,size=65536,type=linux\n",check=True)
         subprocess.run(["qemu-img","convert","-f","raw","-O","qcow2",str(witnessraw),str(witness)],check=True)
@@ -49,12 +59,16 @@ def run(args):
         if args.cursor_qa:
             command+=["-device","virtio-tablet-pci"]
         if args.iso:
+            if not args.legacy_install2:
+                command += ["-audiodev", "none,id=qa_audio", "-device", "intel-hda", "-device", "hda-duplex,audiodev=qa_audio"]
             vars_file=out/"OVMF_VARS.private.fd"
             shutil.copyfile(args.ovmf_vars,vars_file)
             command+=["-drive","if=pflash,format=raw,readonly=on,file="+str(args.ovmf_code),
                       "-drive","if=pflash,format=raw,file="+str(vars_file),
                       ]
-            if args.install_qa:
+            if args.usb_live and not args.install_qa:
+                command+=["-device","qemu-xhci","-drive","if=none,id=usbiso,format=raw,readonly=on,file="+str(args.iso),"-device","usb-storage,drive=usbiso,bootindex=1"]
+            elif args.install_qa:
                 # Actual hybrid ISO presented as USB storage, not a CD-ROM.
                 command+=["-device","qemu-xhci",
                     "-drive","if=none,id=usbiso,format=raw,readonly=on,file="+str(args.iso),
@@ -110,7 +124,36 @@ def run(args):
                     assert len(set(pixels))>10
                     return dim,pixels
                 qmp("qmp_capabilities")
+                def ocr(name):
+                    path=out/(name+".ppm")
+                    qmp("screendump",{"filename":str(path)})
+                    return subprocess.run(["tesseract",str(path),"stdout","--psm","6"],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,timeout=5,check=False).stdout.lower()
+                if args.boot_mode!="normal":
+                    assert args.iso and not args.legacy_install2
+                    end=time.monotonic()+45
+                    while time.monotonic()<end:
+                        words=ocr("00-boot-menu")
+                        if "veyraos" in words and "verify" in words and "diagnostics" in words:break
+                        time.sleep(.25)
+                    else:raise AssertionError("Veyra boot menu not recognized")
+                    choice={"check":1,"diagnostics":2,"splash":3}[args.boot_mode]
+                    for key in ["home"]+["down"]*choice+["ret"]:
+                        qmp("send-key",{"keys":[{"type":"qcode","data":key}],"hold-time":80});time.sleep(.15)
+                    if args.boot_mode=="diagnostics":
+                        end=time.monotonic()+300
+                        while time.monotonic()<end:
+                            words=ocr("01-diagnostics")
+                            if "veyraos" in words and "hardware diagnostics" in words and "detected drives" in words:break
+                            time.sleep(1)
+                        else:raise AssertionError("Read-only diagnostic menu not displayed")
+                        assert "VEYRA_INSTALL_WORKER=ready" not in read_log() and "installer step=Splash" not in read_log()
+                        (out/"acceptance.json").write_text(json.dumps({"diagnostic_menu":True,"worker_not_started":True,"installer_not_started":True,"physical_disks":False},indent=2));qmp("quit");return
+                    if args.boot_mode=="check":wait(lambda t:"Checksum is OK" in t,"Archiso checksum before boot",600)
                 wait(lambda t:flip_after(t,"installer step=Splash"),"DRM scanout of installer splash",300 if args.iso else 180)
+                if args.iso and not args.legacy_install2:
+                    wait(lambda t:"VEYRA_INSTALL_WORKER=ready media=readonly cow=tmpfs" in t and "installer Live ready=true" in t,"Read-only USB and installer startup readiness",45)
+                    wait(lambda t:"VEYRA_LIVE_NETWORK=ready" in t,"Live NetworkManager and scoped Wi-Fi permissions",30)
+                    wait(lambda t:"VEYRA_NATIVE_SESSION=ready" in t and "VEYRA_NATIVE_AUDIO=ready" in t and "VEYRA_NATIVE_AUDIO_SINK=ready" in t,"Live active local session and emulated audio sink",45)
                 time.sleep(.3)
                 dim,splash=capture("01-splash")
                 qmp("send-key",{"keys":[{"type":"qcode","data":"ret"}],"hold-time":100})
@@ -146,49 +189,70 @@ def run(args):
                     move_abs(855,420)
                     for step in ["Keyboard","KeyboardOffer","Region","Disk"]:
                         enter_step(step)
-                    # Select the existing non-bootable test image row, then
-                    # navigate only to the Account page. Never activate install.
-                    def key_and_flip(key):
-                        before=read_log().count("native DRM frame presented")
-                        qmp("send-key",{"keys":[{"type":"qcode","data":key}],"hold-time":150})
-                        wait(lambda t:t.count("native DRM frame presented")>before,
-                             "Keyboard action "+key,45)
-                        time.sleep(2.0)
-                    # Keyboard traversal avoids button-debounce of software
-                    # emulation. Order is Test, Back, Next after Test chosen.
-                    for key in ["tab","spc","tab","tab"]:
-                        key_and_flip(key)
-                    enter_step("Account")
-                    move_abs(445,250)
-                    t=wait(lambda t:"installer named cursor=Text" in t and flip_after(t,"native cursor shape=Text"),
-                           "Presented I-beam from real Wayland cursor-shape request",45)
-                    capture("06-text")
-                    assert "installer step=Installing" not in t
-                    if args.install_qa:
-                        # Same wizard and real selection as a user; no root
-                        # console, no test bypass, no preinstalled disk.
-                        enter_step("Review")
-                        capture("07-review")
-                        # Explicit target confirmation before install.
-                        for key in ["tab","spc","tab","tab"]:
+                    if args.iso and not args.install_qa and not args.legacy_install2:
+                        t=wait(lambda t:"installer live inventory disks=" in t and "eligible=0 unavailable=false" in t,"Live disk inventory with no target",30)
+                        qmp("send-key",{"keys":[{"type":"qcode","data":"ret"}],"hold-time":100})
+                        time.sleep(2)
+                        t=read_log()
+                        assert "installer step=Account" not in t and "installer step=Installing" not in t
+                        capture("06-no-disks")
+                        (out/"cursor-acceptance.json").write_text(json.dumps({"arrow":True,"diagonal_resize":True,"wayland_named_text":False,"diskless_install_blocked":True,"raw_disks":False},indent=2))
+                    else:
+                        # Select the existing non-bootable test image row, then
+                        # navigate only to the Account page. Never activate install.
+                        def key_and_flip(key):
+                            before=read_log().count("native DRM frame presented")
+                            qmp("send-key",{"keys":[{"type":"qcode","data":key}],"hold-time":150})
+                            wait(lambda t:t.count("native DRM frame presented")>before,
+                                 "Keyboard action "+key,45)
+                            time.sleep(2.0)
+                        # Real inventory order: selected vda, other eligible vdb, Refresh, Back, Next.
+                        keys=["tab","spc","tab","tab","tab","tab"] if args.install_qa and not args.legacy_install2 else ["tab","spc","tab","tab"]
+                        for key in keys:
                             key_and_flip(key)
-                        enter_step("Installing")
-                        # The root service logs to journald, NOT serial.
-                        # The real GUI receives DONE only after worker unmount
-                        # and fsck; its non-fixture receipt is on serial.
-                        receipt = ("installer verified: Receipt { gpt: true, efi: true, ext4: true, "
-                                   "fixture: false, logical_bytes: 25769803776, allocated_bytes: 0 }")
-                        t=wait(lambda t:receipt in t or "installer step=Failed" in t
-                               or "installer error:" in t,"Real offline installation receipt",900)
-                        if receipt not in t:
-                            raise RuntimeError(t[-7000:])
-                        for phase in ("Partition","Filesystems","Fixture","Verify"):
-                            assert "installer phase="+phase in t, phase
-                        t=wait(lambda t:receipt in t and flip_after(t,"installer step=Done"),
-                               "Verified wizard success after actual receipt",90)
-                        capture("08-installed")
-                    (out/"cursor-acceptance.json").write_text(json.dumps({"arrow":True,"diagonal_resize":True,
-                       "wayland_named_text":True,"raw_disks":False},indent=2))
+                        if args.install_qa and not args.legacy_install2:
+                            assert "installer live inventory disks=3 eligible=2 unavailable=false" in read_log()
+                            assert "installer selected disk=vda" in read_log()
+                            assert "installer selected disk=vdb" not in read_log()
+                        enter_step("Account")
+                        move_abs(445,250)
+                        t=wait(lambda t:"installer named cursor=Text" in t and flip_after(t,"native cursor shape=Text"),
+                               "Presented I-beam from real Wayland cursor-shape request",45)
+                        capture("06-text")
+                        assert "installer step=Installing" not in t
+                        if args.install_qa:
+                            # Same wizard and real selection as a user; no root
+                            # console, no test bypass, no preinstalled disk.
+                            if args.password_qa:
+                                # Known synthetic fixture, not a real credential.
+                                for key in ("tab","tab","tab",*"veyra","tab",*"veyra"):
+                                    key_and_flip(key)
+                            enter_step("Review")
+                            if not args.legacy_install2:
+                                wait(lambda t:"installer preflight ready=true" in t,"Read-only preflight before erasure confirmation",700)
+                                time.sleep(.4)
+                            capture("07-review")
+                            # Explicit target confirmation before install.
+                            for key in ["tab","spc","tab","tab"]:
+                                key_and_flip(key)
+                            enter_step("Installing")
+                            # The root service logs to journald, NOT serial.
+                            # The real GUI receives DONE only after worker unmount
+                            # and fsck; its non-fixture receipt is on serial.
+                            receipt = ("installer verified: Receipt { gpt: true, efi: true, ext4: true, "
+                                       "fixture: false, logical_bytes: 25769803776, allocated_bytes: 0 }")
+                            t=wait(lambda t:receipt in t or "installer step=Failed" in t
+                                   or "installer error:" in t,"Real offline installation receipt",1800)
+                            if receipt not in t:
+                                raise RuntimeError(t[-7000:])
+                            phases=("Partition","Filesystems","Fixture","Verify") if args.legacy_install2 else ("Preflight","Partition","Filesystems","Copy","Configure","Verify")
+                            for phase in phases:
+                                assert "installer phase="+phase in t, phase
+                            t=wait(lambda t:receipt in t and flip_after(t,"installer step=Done"),
+                                   "Verified wizard success after actual receipt",90)
+                            capture("08-installed")
+                        (out/"cursor-acceptance.json").write_text(json.dumps({"arrow":True,"diagonal_resize":True,
+                           "wayland_named_text":True,"raw_disks":False},indent=2))
                 flips=[line for line in t.splitlines() if "native DRM frame presented" in line]
                 assert len(flips)>=3
                 if args.require_glass:
@@ -204,7 +268,7 @@ def run(args):
                     proc.wait(timeout=30)
                     assert sha(witness)==witness_before
                     record.update({"offline_gui_install":True,"worker_verified_receipt":True,"usb_boot":True,"witness_unchanged":True,
-                                   "witness_sha256":witness_before,"physical_disks":False})
+                                   "witness_sha256":witness_before,"selected_existing_disk_erased":not args.legacy_install2,"physical_disks":False})
                     (out/"acceptance.json").write_text(json.dumps(record,indent=2))
         finally:
             if proc.poll() is None:
@@ -217,15 +281,20 @@ if __name__=="__main__":
     p.add_argument("--kernel",type=Path)
     p.add_argument("--initrd",type=Path)
     p.add_argument("--iso",type=Path)
+    p.add_argument("--usb-live",action="store_true",help="USB boot with no installation target")
+    p.add_argument("--boot-mode",choices=("normal","check","diagnostics","splash"),default="normal")
     p.add_argument("--ovmf-code",type=Path)
     p.add_argument("--ovmf-vars",type=Path)
     p.add_argument("--require-glass",action="store_true")
     p.add_argument("--cursor-qa",action="store_true")
     p.add_argument("--install-qa",action="store_true")
+    p.add_argument("--password-qa",action="store_true",help="Set a synthetic password in the actual installed account")
+    p.add_argument("--legacy-install2",action="store_true",help="Only for the immutable historical install.2 artifact")
     p.add_argument("--out",type=Path,required=True)
     p.add_argument("--qemu",type=Path,default=Path("/usr/bin/qemu-system-x86_64"))
     p.add_argument("--firmware",type=Path)
     p.add_argument("--memory",type=int,default=2000)
     args=p.parse_args()
-    if not 1024<=args.memory<=4096: p.error("memory must be 1024–4096 MiB")
+    if not 1024<=args.memory<=8192: p.error("memory must be 1024–8192 MiB")
+    if args.password_qa and (not args.install_qa or args.legacy_install2 or not args.cursor_qa):p.error("password QA needs current real installer GUI")
     run(args)

@@ -1,5 +1,6 @@
 mod batch_ui;
 mod context_menu;
+mod directory_watch;
 mod drag_drop;
 mod wayland_drag;
 mod file_operations;
@@ -11,12 +12,27 @@ use veyra_files::open_file;
 mod preview;
 mod progress_window;
 mod selection;
+mod storage;
+mod storage_device;
+mod storage_control;
+#[path = "../../veyra-compositor/src/network_bus.rs"]
+#[allow(dead_code)]
+mod storage_bus;
 mod theme_watch;
 mod thumbnails;
 mod video_preview;
 mod video_audio;
 mod view;
 mod wayland_clipboard;
+mod workflow_panel;
+mod workflows;
+mod organizer;
+mod tag_collections_ui;
+mod collection_actions;
+mod sidebar_state;
+mod search_motion;
+mod open_with_ui;
+mod cross_conflict_panel;
 
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState},
@@ -43,7 +59,7 @@ use std::{
     ffi::{OsStr, OsString},
     io,
     os::fd::{AsFd, AsRawFd},
-    path::Path,
+    path::{Path, PathBuf},
 };
 use veyra_ui::{
     ChromeHit, Fonts,
@@ -65,6 +81,7 @@ use file_operations::{
     CopyByteProgress, CopyGroup, CopyGroupChoice, Operation, Outcome, TrashEntry,
 };
 use selection::{ItemId, Selection};
+use file_operations::volume_transfer as cross_copy;
 use view::{Hit, Sidebar, ViewStyle};
 
 #[derive(Clone, Copy)]
@@ -78,6 +95,7 @@ impl FileOpenFeedback {
         match self {
             Self::Opening => ("opening", "Открытие файла…", false),
             Self::Done(St::Opened) => ("opened", "Файл передан приложению", false),
+            Self::Done(St::OpenedPreferenceFailed)=>("opened-preference-failed","Файл открыт, но выбор приложения не сохранён",true),
             Self::Done(St::NoHandler) => (
                 "no-handler",
                 "Нет приложения по умолчанию для этого файла",
@@ -170,6 +188,7 @@ enum MutationIntent {
     TrashFile(Box<TrashIntent>),
     TrashList(u64),
     Restore(Box<TrashEntry>),
+    EmptyTrash,
     GroupStep,
 }
 
@@ -249,17 +268,36 @@ struct App {
     pressed: Option<Hit>,
     pressed_entry: Option<ItemId>,
     browser: model::Browser,
+    refresh_requested: bool,
+    storage_worker: Option<storage_control::Worker>,
+    storage_pending: bool,
+    cross_worker: Option<cross_copy::Worker>,
+    cross_pending: bool,
+    cross_conflict:Option<cross_conflict_panel::Panel>,
+    cross_move_generation: Option<u64>,
+    cross_clipboard: Option<cross_copy::Clipboard>,
+    cross_status: Option<(String, bool)>,
+    cross_progress: (u64, usize),
+    workflows: workflows::Workflows,
+    organizer: organizer::Organizer,
+    tag_collections:tag_collections_ui::TagCollectionsUi,
     style: ViewStyle,
     scroll: f32,
+    sidebar_scroll:f32,
+    sidebar_state:sidebar_state::State,
     selection: Selection,
     last_click: Option<(ItemId, u32)>,
     blank_pressed: bool,
     drag_drop: drag_drop::DragDrop,
     wayland_drag: wayland_drag::Session,
     search: Option<String>,
+    search_motion: search_motion::SearchMotion,
+    toolbar_pointer: Option<(f64,f64)>,
     more_open: bool,
+    toolbar_sort_open: bool,
     context: Option<FileContext>,
     context_target: Option<ItemId>,
+    context_tags:Option<(file_operations::Directory,Vec<file_operations::Source>)>,
     context_batch: Option<file_operations::FileBatch>,
     context_backdrop: ContextBackdrop,
     preview: Option<usize>,
@@ -270,6 +308,7 @@ struct App {
     thumbnail_worker: Option<thumbnails::Worker>,
     details: bool,
     open_worker: Option<open_file::Worker>,
+    open_with:open_with_ui::OpenWithUi,
     open_sequence: u64,
     open_pending: Option<u64>,
     open_feedback: Option<FileOpenFeedback>,
@@ -319,16 +358,11 @@ fn main() -> std::process::ExitCode {
 }
 
 fn observed_entry_artwork(browser: &model::Browser, entry: &model::Entry) -> view::EntryArtwork {
+    if browser.in_locations() { return view::EntryArtwork::volume(entry.folder); }
     // Trash's key names its private entry; its actual original filename
     // is retained by the verified trash record. Never classify escaped UI text.
-    let name = entry
-        .trash
-        .as_ref()
-        .map_or(entry.key.as_os_str(), |record| record.name());
-    let executable = entry
-        .source
-        .as_ref()
-        .is_some_and(file_operations::Source::has_executable_mode);
+    let name=entry.actual_name();
+    let executable=entry.display_source().is_some_and(file_operations::Source::has_executable_mode);
     let absolute = if entry.folder
         && entry
             .source
@@ -398,6 +432,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let drag_key=wayland_drag::inherited_key(&conn);
     let nested_clipboard = wayland_clipboard::nested_parent(&conn, menu_channel.is_some()||drag_key.is_some());
+    let browser = model::Browser::new();
+    let initial_style = browser.folder_view().style;
+    let mut organizer = organizer::Organizer::new(browser.root_path());
+    let workflows=workflows::Workflows::new(browser.root_path());
+    organizer.refresh_tags(&browser);
+    let storage_worker = if browser.storage_enabled() { storage_control::Worker::start().ok() } else { None };
+    let cross_worker = if browser.storage_enabled() { cross_copy::Worker::start().ok() } else { None };
     let mut app = App {
         registry: RegistryState::new(&globals),
         seats: SeatState::new(&globals, &qh),
@@ -415,18 +456,32 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         hover: None,
         pressed: None,
         pressed_entry: None,
-        browser: model::Browser::new(),
-        style: ViewStyle::Grid,
+        browser,
+        refresh_requested: false,
+        storage_worker,
+        storage_pending: false,
+        cross_worker, cross_pending: false, cross_conflict:None, cross_move_generation: None, cross_clipboard: None,
+        cross_status: None, cross_progress: (0,0),
+        workflows,
+        organizer,
+        tag_collections:tag_collections_ui::TagCollectionsUi::new(),
+        style: initial_style,
         scroll: 0.,
+        sidebar_scroll:0.,
+        sidebar_state:sidebar_state::State::default(),
         selection: Selection::default(),
         last_click: None,
         blank_pressed: false,
         drag_drop: drag_drop::DragDrop::default(),
         wayland_drag: wayland_drag::Session::new(drag_key,qh.clone()),
         search: None,
+        search_motion: search_motion::SearchMotion::new(std::env::var("VEYRA_REDUCE_MOTION").as_deref() == Ok("1")),
+        toolbar_pointer:None,
         more_open: false,
+        toolbar_sort_open: false,
         context: None,
         context_target: None,
+        context_tags:None,
         context_batch: None,
         context_backdrop: ContextBackdrop::default(),
         preview: None,
@@ -443,6 +498,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         open_worker: open_file::Worker::start()
             .map_err(|err| eprintln!("Veyra Files: file opener unavailable: {err}"))
             .ok(),
+        open_with:open_with_ui::OpenWithUi::new(),
         open_sequence: 0,
         open_pending: None,
         open_feedback: None,
@@ -504,6 +560,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     app.window.commit();
     app.request_folder_recovery();
+    let mut directory_watch = directory_watch::DirectoryWatch::default();
+    let mut next_storage_check = std::time::Instant::now();
     while !app.exit {
         queue.dispatch_pending(&mut app)?;
         if app.lifecycle.take_close() {
@@ -518,6 +576,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             app.logo = false;
             app.shift = false;
             app.close_panel();
+            app.close_workflow();
+            app.close_organizer();
+            app.close_tag_collection();
+            app.close_open_with();
             app.inline_name = None;
             app.pressed_entry = None;
             app.blank_pressed = false;
@@ -580,6 +642,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         app.action(Hit::Sidebar(Sidebar::Trash), 0);
                     }
                     if app.lifecycle.reopen() {
+                        if command==Command::Open&&app.browser.in_collection(){app.browser.refresh();app.nav();}
                         app.window.commit();
                         eprintln!("native lifecycle window reopened app=files");
                     }
@@ -591,6 +654,34 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             app.finish_clipboard_read();
             app.drive_copy_group();
             app.flush_trash_listing();
+            app.tag_collection_tick();app.smart_collection_tick();
+            if app.sidebar_state.tick(std::time::Instant::now()){app.dirty=true;if app.trace{if app.sidebar_state.indicator_visible(){println!("files sidebar indicator alpha={}",app.sidebar_state.indicator_alpha());}else{println!("files sidebar indicator hidden");}}}
+            if app.cross_pending {
+                if let Some(progress) = app.cross_worker.as_ref().map(cross_copy::Worker::progress) {
+                    if progress != app.cross_progress {
+                        app.cross_progress = progress;
+                        let label = if app.cross_move_generation.is_some() {"Перенос"} else {"Копирование"};
+                        app.cross_status = Some((format!("{}: {} МиБ · {} готово · Esc отменяет", label, progress.0/1048576, progress.1), false));
+                        app.dirty = true;
+                    }
+                }
+            }
+        }
+        if !app.exit {
+            directory_watch.sync(app.browser.watch_dir());
+            if app.refresh_requested {
+                app.refresh_requested = false;
+                directory_watch.request(true);
+            }
+            if app.browser.in_storage() && app.directory_refresh_allowed()
+                && std::time::Instant::now() >= next_storage_check {
+                next_storage_check = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                if app.browser.storage_changed() { directory_watch.request(true); }
+            }
+            if directory_watch.take_due(app.directory_refresh_allowed()) {
+                app.refresh_directory();
+                directory_watch.rearm_after_refresh(app.browser.watch_dir());
+            }
         }
         // Always dispatch Wayland focus/navigation before considering an IPC
         // click that arrived in the same poll cycle.
@@ -612,6 +703,21 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         if !app.exit && !app.lifecycle.is_closed() {
             app.sync_progress_window(&compositor, &shell, &qh);
         }
+        if !app.exit {
+            let now=std::time::Instant::now();
+            // Keep one authoritative, frozen pose for both painting and hit
+            // testing. Only configured, visible wide layouts need frames.
+            if app.search_motion.update(now,app.search.is_some(),app.configured && !app.lifecycle.is_closed() && app.size.0>=708) {
+                if let Some(pos)=app.toolbar_pointer
+                    && app.context.is_none() && !app.more_open && app.preview.is_none()
+                    && !app.mutation_blocks_input()
+                {
+                    app.set_hover(app.layout().hit(pos));
+                }
+                app.dirty=true;
+                if app.trace {println!("files toolbar search motion progress={} width={}",app.search_motion.progress(),app.size.0);}
+            }
+        }
         if app.configured && app.dirty && !app.exit {
             app.draw()?;
         }
@@ -632,6 +738,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             Err(WaylandError::Io(err)) if err.kind() == io::ErrorKind::WouldBlock => libc::POLLOUT,
             Err(err) => return Err(err.into()),
         };
+        let workflow_fds = app.workflows.fds();
         let mut fds = [
             libc::pollfd {
                 fd: guard.connection_fd().as_raw_fd(),
@@ -687,10 +794,27 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 revents: 0,
             },
             libc::pollfd {fd:app.wayland_drag.fd(),events:libc::POLLIN,revents:0},
+            libc::pollfd {fd:directory_watch.fd(),events:libc::POLLIN,revents:0},
+            libc::pollfd {fd:app.storage_worker.as_ref().map_or(-1, storage_control::Worker::fd),events:libc::POLLIN,revents:0},
+            libc::pollfd {fd:app.cross_worker.as_ref().map_or(-1, cross_copy::Worker::fd),events:libc::POLLIN,revents:0},
+            libc::pollfd {fd:workflow_fds[0],events:libc::POLLIN,revents:0},
+            libc::pollfd {fd:workflow_fds[1],events:libc::POLLIN,revents:0},
+            libc::pollfd {fd:workflow_fds[2],events:libc::POLLIN,revents:0},
+            libc::pollfd {fd:app.tag_collections.fd(),events:libc::POLLIN,revents:0},
+            libc::pollfd {fd:app.workflows.smart_fd(),events:libc::POLLIN,revents:0},
         ];
         // The owned file descriptors remain valid during poll.
         let video_timeout = app.video_preview_timeout();
-        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, video_timeout) };
+        let refresh_timeout = directory_watch.timeout(app.directory_refresh_allowed());
+        // Cheap storage inventory check only while the location is visible.
+        // No timer on the ordinary home/Trash view and no repaint if unchanged.
+        let storage_timeout = if app.browser.in_storage() && app.directory_refresh_allowed() {
+            next_storage_check.saturating_duration_since(std::time::Instant::now())
+                .as_millis().max(1).min(2000) as i32
+        } else { -1 };
+        let timeout = [video_timeout, refresh_timeout, storage_timeout, app.tag_collection_timeout(), app.smart_collection_timeout(), app.sidebar_state.timeout(std::time::Instant::now()), app.search_motion.timeout(std::time::Instant::now()), if app.cross_pending {100} else {-1}].into_iter()
+            .filter(|t| *t >= 0).min().unwrap_or(-1);
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
         if rc < 0 {
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::Interrupted {
@@ -700,6 +824,55 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         let broken = libc::POLLERR | libc::POLLHUP | libc::POLLNVAL;
         if fds[9].revents & (libc::POLLIN|broken) !=0 {app.consume_wayland_drag();}
+        if fds[10].revents != 0 {
+            directory_watch.ready(fds[10].revents & broken != 0);
+        }
+        if fds[11].revents & libc::POLLIN != 0 {
+            if let Some(outcome) = app.storage_worker.as_mut().and_then(storage_control::Worker::take) {
+                app.storage_pending = false;
+                app.refresh_requested = true;
+                let (status, text, warn) = outcome.status();
+                app.set_mutation_notice(status, text, warn);
+                if app.trace { println!("files storage result={status}"); }
+            }
+        }
+        if fds[11].revents & broken != 0 {
+            app.storage_worker = None;
+            if app.storage_pending {
+                app.storage_pending = false;
+                app.refresh_requested = true;
+                app.set_mutation_notice("storage-verify", "Действие не подтверждено. Обновите список", true);
+            }
+        }
+        // The conflict and final-result channels share the wake fd. Also drain
+        // on the existing bounded cross-progress timeout, covering a wake
+        // published between draining the conflict queue and the result pipe.
+        if app.cross_pending || fds[12].revents & libc::POLLIN != 0 {
+            if let Some(c)=app.cross_worker.as_ref().and_then(cross_copy::Worker::take_conflict){app.present_cross_conflict(c);}
+            if let Some(report) = app.cross_worker.as_mut().and_then(cross_copy::Worker::take) {
+                app.finish_cross_copy(report);
+            }
+        }
+        if fds[12].revents & broken != 0 {
+            app.clear_cross_conflict();
+            app.cross_worker = None;
+            if app.cross_pending {
+                app.cross_pending = false;
+                app.refresh_requested = true;
+                let label = if app.cross_move_generation.take().is_some() {
+                    "Перенос требует проверки: проверьте обе папки и Veyra Move Recovery"
+                } else {"Результат требует проверки; оригиналы не удалены"};
+                app.cross_status = Some((label.into(), true));
+                app.dirty = true;
+            }
+        }
+        if fds[16].revents & libc::POLLIN!=0{app.tag_collection_ready();}
+        if fds[16].revents & broken!=0{app.tag_collection_failed();}
+        if fds[17].revents!=0{app.smart_collection_ready(fds[17].revents&broken!=0);}
+        for index in 0..3 {
+            let events = fds[13+index].revents;
+            if events != 0 { app.workflow_ready(index, events & broken != 0); }
+        }
         if fds[0].revents & (libc::POLLIN | broken) != 0 {
             match guard.read() {
                 Ok(_) => (),
@@ -742,12 +915,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         if fds[3].revents & libc::POLLIN != 0 {
-            while let Some((sequence, status)) =
-                app.open_worker.as_mut().and_then(open_file::Worker::take)
-            {
-                if app.open_pending == Some(sequence) {
-                    app.open_pending = None;
-                    app.set_open_feedback(FileOpenFeedback::Done(status));
+            while let Some(reply)=app.open_worker.as_mut().and_then(open_file::Worker::take_reply){
+                match reply {
+                    open_file::Reply::Opened(sequence,status)=>if app.open_pending==Some(sequence){app.open_pending=None;app.set_open_feedback(FileOpenFeedback::Done(status));},
+                    open_file::Reply::Choices(sequence,result)=>app.open_with_reply(sequence,result),
                 }
             }
         }
@@ -827,8 +998,75 @@ fn load_theme(fallback: ThemeChoice) -> ThemeChoice {
 }
 
 impl App {
+    fn directory_refresh_allowed(&self) -> bool {
+        self.configured && !self.lifecycle.is_closed()
+            && !self.browser.in_trash() && !self.storage_pending && !self.cross_pending && !self.workflows.executing
+            // Recovery only touches private hidden journal entries and has no
+            // completion fd. Do not make directory refresh wait on it.
+            && self.mutation_pending.is_none()
+            && self.copy_group.is_none()
+            && self.open_pending.is_none()
+            && !self.system_clip.pending_read()
+            && !self.wayland_drag.busy()
+            && !self.drag_armed()
+            && self.inline_name.is_none()
+            && self.context.is_none()
+            && self.pressed.is_none()
+            && self.pressed_entry.is_none()
+            && !self.blank_pressed
+    }
+
+    fn refresh_directory(&mut self) {
+        if self.browser.in_trash()||self.browser.in_collection() { return; }
+        let previous = std::mem::take(&mut self.browser.entries);
+        let previous_dir = self.browser.watch_dir().cloned();
+        let previous_error = self.browser.error.clone();
+        let previous_incomplete = self.browser.listing_incomplete;
+        self.browser.refresh();
+        self.organizer.refresh();
+        self.organizer.refresh_tags(&self.browser);
+        let directory_changed = previous_dir.as_ref() != self.browser.watch_dir();
+        if !directory_changed && previous == self.browser.entries
+            && previous_error == self.browser.error
+            && previous_incomplete == self.browser.listing_incomplete {
+            return;
+        }
+        // A replacement at an identical filename is not the selected object.
+        // Preserve selection and the current preview only for exact observed
+        // snapshots; never implicitly retarget a pending operation.
+        let stable: std::collections::HashMap<_, _> = previous.iter()
+            .filter(|entry| entry.source.is_some())
+            .map(|entry| (entry.key.as_os_str(), entry)).collect();
+        let unchanged = |entry: &model::Entry| {
+            !directory_changed && stable.get(entry.key.as_os_str())
+                .is_some_and(|old| **old == *entry)
+        };
+        let visible = self.visible().into_iter()
+            .map(|i| &self.browser.entries[i])
+            .filter(|entry| unchanged(entry))
+            .map(|entry| ItemId(entry.key.clone())).collect::<Vec<_>>();
+        let preview = self.preview.and_then(|i| previous.get(i)).and_then(|old| {
+            self.browser.entries.iter().position(|entry| entry.key == old.key && unchanged(entry))
+        });
+        if self.preview.is_some() && preview.is_none() {
+            self.close_panel();
+        } else {
+            self.preview = preview;
+        }
+        self.selection.reconcile(&visible);
+        self.last_click = None;
+        self.hover = None;
+        self.selection_changed();
+        self.set_scroll(self.scroll);
+        if self.trace {
+            println!("files refresh entries={} incomplete={} unavailable={} selection={}",
+                self.browser.entries.len(), self.browser.listing_incomplete,
+                self.browser.error.is_some(), self.selection.len());
+        }
+    }
+
     fn session_quit_busy(&self) -> bool {
-        self.mutation_pending.is_some()
+        self.storage_pending || self.cross_pending || self.workflows.executing || self.mutation_pending.is_some()
             || self.copy_group.is_some()
             || self.open_pending.is_some()
             || self.system_clip.pending_read()
@@ -840,7 +1078,7 @@ impl App {
     }
 
     fn close_window(&mut self) {
-        if self.wayland_drag.busy() || (self.lifecycle.fd()<0 && self.session_quit_busy()){
+        if self.workflows.executing || self.cross_pending || self.wayland_drag.busy() || (self.lifecycle.fd()<0 && self.session_quit_busy()){
             self.set_mutation_notice("busy","Дождитесь завершения операции",true);return;
         }
         if !self.lifecycle.request_close() {
@@ -887,13 +1125,62 @@ impl App {
             .filter_map(|(i, e)| self.visible_entry(e, &term).then_some(i))
             .collect()
     }
+    fn storage_actions(&self) -> Vec<storage::Action> {
+        if self.storage_worker.is_none() { return Vec::new(); }
+        self.selected_model().and_then(|i| self.browser.storage_volume(i))
+            .map_or_else(Vec::new, |v| v.actions())
+    }
+    fn begin_storage_action(&mut self, action: storage::Action) {
+        if !self.focused || !self.configured || self.session_quit_busy()
+            || self.preview.is_some() || self.inline_name.is_some() || self.context.is_some() {
+            return;
+        }
+        let Some(volume) = self.selected_model().and_then(|i| self.browser.storage_volume(i)).cloned() else { return };
+        if !volume.actions().contains(&action) { return; }
+        if self.storage_worker.as_ref().is_some_and(|w| w.request(action, volume)) {
+            self.storage_pending = true;
+            self.set_mutation_notice("storage-pending", "Операция с накопителем…", false);
+            if self.trace { println!("files storage action={action:?}"); }
+        }
+    }
+
     fn layout(&self) -> view::Layout {
+        let visible=self.visible();
         view::Layout::new(
             self.size.0,
             self.size.1,
             self.style,
-            self.visible().len(),
+            visible.len(),
             self.scroll,
+        )
+        .with_search_motion(self.search_motion.fraction())
+        .with_toolbar_features(self.more_open && self.toolbar_sort_open,self.tag_selection().is_some())
+        .with_tabs(self.browser.tabs().into_iter().map(|tab| (tab.id,tab.title,tab.active)).collect())
+        .with_organizer(self.organizer.favorites_enabled(),
+            self.organizer.sidebar(if self.browser.in_storage()||self.browser.in_trash(){&[]}else{self.browser.path()}),
+            self.visible().into_iter().enumerate().filter_map(|(visible,i)|{
+                let mut colors=self.organizer.dots(&self.browser.entries[i].key);
+                if let Some(model::CollectionLocation{id:model::CollectionId::Tag(color),..})=self.browser.collection(){
+                    if let Some(c)=file_operations::tags::TagColor::ALL.get(*color as usize){
+                        let [r,g,b]=c.rgb();colors.push((u32::from(r)<<16)|(u32::from(g)<<8)|u32::from(b));
+                    }
+                }
+                (!colors.is_empty()).then_some((visible,colors))
+            }).collect())
+
+        .with_storage(self.browser.storage_enabled(), self.browser.in_storage() && self.browser.error.is_some())
+        .with_sidebar_sections(self.organizer.tags.enabled()&&self.tag_collections.available(),self.browser.root_path().is_some(),self.smart_names(),self.sidebar_scroll)
+        .with_sidebar_state(self.sidebar_state.collapsed_mask(),self.sidebar_state.indicator_alpha())
+        .with_virtual_sidebar_selection(self.browser.collection().and_then(|l|match l.id{
+            model::CollectionId::Tag(i)=>Some(Hit::TagCollection(i)),
+            model::CollectionId::Smart(_)=>self.smart_collection_sidebar_index().map(Hit::SmartFolder)
+        }))
+        .with_collection_status(self.browser.in_collection().then(||if let Some(error)=&self.browser.error{error.clone()}else if self.browser.collection_loading(){"Поиск объектов…".into()}else if self.browser.listing_incomplete{"Нет найденных объектов · результаты неполные".into()}else{"Нет объектов в коллекции".into()}))
+        .with_storage_actions(self.storage_actions(), self.storage_pending || self.cross_pending)
+        .with_cross_controls(
+            self.browser.storage_transfer_hint() && self.cross_worker.is_some() && (1..=64).contains(&self.selection.len()),
+            self.browser.storage_transfer_hint() && self.browser.storage_writable()
+                && self.cross_clipboard.is_some() && self.system_clip.local_permitted(),
         )
         .with_sort(self.browser.sort_spec())
         .with_preview_position(self.quick_look_position())
@@ -924,6 +1211,7 @@ impl App {
                 None
             },
         )
+        .with_groups(self.browser.group_key(),self.browser.group_sections(&visible))
     }
     fn visible_ids(&self) -> Vec<ItemId> {
         self.visible()
@@ -1001,17 +1289,89 @@ impl App {
         worker.request(directory);
     }
 
+    fn save_active_tab_ui(&mut self) {
+        let selected: Vec<_> = self.visible_ids().into_iter()
+            .filter(|id| self.selection.contains(&id.0)).map(|id|id.0).collect();
+        self.browser.save_tab_ui(self.scroll, &selected);
+    }
+    fn tab_available(&self) -> bool {
+        self.focused && self.configured && !self.session_quit_busy()
+            && self.inline_name.is_none() && self.context.is_none() && self.workflows.active.is_none() && self.organizer.active.is_none()&&self.open_with.active.is_none()
+            && !self.drag_armed() && !self.wayland_drag.busy()
+    }
+    fn restore_active_tab_ui(&mut self) {
+        self.nav();
+        self.style = self.browser.folder_view().style;
+        let (scroll, selected) = self.browser.restored_tab_ui();
+        let visible = self.visible_ids();
+        let selected: Vec<_> = selected.into_iter().map(ItemId)
+            .filter(|id| visible.contains(id)).collect();
+        self.selection.select_all(&selected);
+        self.selection_changed();
+        self.set_scroll(scroll);
+        self.dirty = true;
+        if self.trace {
+            println!("files tab active={} total={}", self.browser.active_tab_id(), self.browser.tabs().len());
+        }
+    }
+    fn new_tab(&mut self) {
+        if !self.tab_available() { return; }
+        self.save_active_tab_ui();
+        if self.browser.add_tab().is_some() { self.restore_active_tab_ui(); }
+        else { self.set_mutation_notice("tab-limit", "Открыто максимальное число вкладок", false); }
+    }
+    fn switch_tab(&mut self, id: u64) {
+        if !self.tab_available() || id == self.browser.active_tab_id() { return; }
+        self.save_active_tab_ui();
+        if self.browser.switch_tab(id) { self.restore_active_tab_ui(); }
+    }
+    fn close_tab(&mut self, id: u64) {
+        if !self.tab_available() { return; }
+        let active = self.browser.active_tab_id();
+        self.save_active_tab_ui();
+        if self.browser.close_tab(id) {
+            if self.browser.active_tab_id() != active { self.restore_active_tab_ui(); }
+            else {
+                self.dirty = true;
+                if self.trace { println!("files tab active={} total={}", active,self.browser.tabs().len()); }
+            }
+        }
+    }
+    fn cycle_tab(&mut self, backward: bool) {
+        let tabs=self.browser.tabs();
+        let Some(i)=tabs.iter().position(|t|t.active) else{return;};
+        if tabs.len()>1 {
+            let next=if backward {(i+tabs.len()-1)%tabs.len()}else{(i+1)%tabs.len()};
+            self.switch_tab(tabs[next].id);
+        }
+    }
+
     fn nav(&mut self) {
+        self.close_workflow();
+        self.close_organizer();
+        self.close_tag_collection();
+        self.close_open_with();
+        self.organizer.refresh();
+        self.organizer.refresh_tags(&self.browser);
+        if !self.cross_pending { self.cross_status = None; }
         self.search = None;
+        if let Some(saved) = self.browser.saved_folder_view() { self.style = saved.style; }
         self.selection.clear();
         self.reset();
         self.trash_epoch = self.trash_epoch.wrapping_add(1);
         self.trash_list_requested = self.browser.in_trash();
         self.trash_list_warning = false;
         self.request_folder_recovery();
+        self.resume_tag_collection();
+        self.sync_smart_collection();
         if self.trace {
             if self.browser.in_trash() {
                 println!("files trash open=true");
+            }
+            if self.browser.in_storage() {
+                println!("files storage view={} readonly={} entries={}",
+                    if self.browser.in_locations() { "locations" } else { "volume" },
+                    !self.browser.storage_writable(), self.browser.entries.len());
             }
             println!(
                 "nav depth={} entries={} unavailable={}",
@@ -1050,8 +1410,7 @@ impl App {
         }
         let directory = self.browser.operation_dir.clone()?;
         let source = self.browser.entries.get(model)?.source.clone()?;
-        source
-            .can_copy_file()
+        (source.can_copy_file() || source.can_copy_folder())
             .then_some(TrashIntent { directory, source })
     }
 
@@ -1068,6 +1427,21 @@ impl App {
                 source: intent.source.clone(),
             },
             MutationIntent::TrashFile(Box::new(intent)),
+        );
+    }
+
+    /// Invoke only from the explicit confirmation button with the original
+    /// snapshot captured before showing the confirmation.
+    fn submit_empty_trash(&mut self, root: PathBuf, confirmed: Vec<TrashEntry>) {
+        if confirmed.is_empty() || !self.browser.in_trash()
+            || self.browser.root_path() != Some(root.as_path())
+            || self.mutation_pending.is_some() || self.copy_group.is_some()
+        {
+            return;
+        }
+        self.queue_mutation(
+            Operation::EmptyTrash { root, confirmed },
+            MutationIntent::EmptyTrash,
         );
     }
 
@@ -1099,6 +1473,7 @@ impl App {
     }
 
     fn open_folder(&mut self, index: usize) {
+        if self.browser.in_collection(){self.open_collection_entry(index,false);return;}
         if self
             .browser
             .entries
@@ -1117,6 +1492,12 @@ impl App {
         }
     }
     fn open_regular_file(&mut self, index: usize) {
+        if self.browser.in_storage() {
+            // Browsing external storage is read-only at this stage; do not
+            // launch an editor that could write through a different policy.
+            self.open_entry_panel(index, self.browser.in_locations());
+            return;
+        }
         use open_file::OpenStatus as St;
         let Some((root, parts)) = self.browser.regular_file_target(index) else {
             self.set_open_feedback(FileOpenFeedback::Done(St::Refused));
@@ -1128,11 +1509,12 @@ impl App {
         }
         self.open_sequence = self.open_sequence.wrapping_add(1);
         let token = self.open_sequence;
+        let Some(source)=self.browser.entries.get(index).and_then(|e|e.source.as_ref())else{self.set_open_feedback(FileOpenFeedback::Done(St::Refused));return;};
         let result = self
             .open_worker
             .as_mut()
             .ok_or(St::Failed)
-            .and_then(|worker| worker.request(token, root, parts));
+            .and_then(|worker| worker.request_observed(token, root, parts,source.open_identity()));
         match result {
             Ok(()) => {
                 self.open_pending = Some(token);
@@ -1151,6 +1533,7 @@ impl App {
         if self.selected_model() != Some(index) {
             return;
         }
+        if self.browser.in_collection(){self.open_collection_entry(index,false);return;}
         if self
             .browser
             .entries
@@ -1167,6 +1550,7 @@ impl App {
     }
 
     fn set_mutation_notice(&mut self, status: &str, text: &'static str, warn: bool) {
+        if !self.cross_pending { self.cross_status = None; }
         self.mutation_notice = Some(MutationNotice { text, warn });
         self.open_feedback = None;
         self.dirty = true;
@@ -1227,7 +1611,7 @@ impl App {
         let selected = self
             .selected_model()
             .and_then(|i| self.browser.entries.get(i));
-        let view_blocked = self.context.is_some() || self.more_open || self.preview.is_some();
+        let view_blocked = self.context.is_some() || self.more_open || self.preview.is_some() || self.workflows.active.is_some() || self.organizer.active.is_some() ||self.open_with.active.is_some();
         let usable_directory = self.browser.error.is_none() && self.browser.operation_dir.is_some();
         let active_surface = self.focused && self.configured && !self.exit;
         let blockers = u8::from(!active_surface)
@@ -1337,7 +1721,181 @@ impl App {
         (sources.len() == self.selection.len()).then_some(BatchClipboard { directory, sources })
     }
 
+    fn remember_cross_clipboard(&mut self, clip: &FilesClipboard, cut: bool) {
+        self.cross_clipboard = None;
+        if self.cross_worker.is_none() { return; }
+        let Some(endpoint) = self.browser.transfer_endpoint() else {return;};
+        let (dir,sources) = match clip {
+            FilesClipboard::Single(entry) => (&entry.directory,vec![entry.source.clone()]),
+            FilesClipboard::Batch(batch) => (&batch.directory,batch.sources.clone()),
+        };
+        if endpoint.directory() == dir {
+            self.cross_clipboard = Some(cross_copy::Clipboard {endpoint,sources,cut});
+        }
+    }
+
+    fn capture_storage_clipboard(&mut self, cut: bool) {
+        let Some(endpoint) = self.browser.transfer_endpoint() else {
+            self.set_mutation_notice("volume-copy-refused", "Этот том не поддерживает копирование", true);
+            return;
+        };
+        let mut sources = Vec::new();
+        for index in self.visible() {
+            let entry = &self.browser.entries[index];
+            if self.selection.contains(&entry.key) {
+                let Some(source) = entry.source.as_ref().filter(|s|s.can_drag()) else {return;};
+                sources.push(source.clone());
+            }
+        }
+        if sources.is_empty() || sources.len()>64 || sources.len()!=self.selection.len() {
+            self.set_mutation_notice("volume-copy-refused","Выберите до 64 файлов или папок",true);
+            return;
+        }
+        if cut && !sources.iter().all(|source|source.can_drag()) {
+            self.set_mutation_notice("volume-move-refused","Объекты не поддерживают безопасный перенос",true);
+            return;
+        }
+        if cut && !endpoint.writable_hint() {
+            self.set_mutation_notice("volume-move-readonly","Для переноса подключите исходный USB для записи",true);
+            return;
+        }
+        let internal_sources=sources.clone();
+        let clip = if sources.len()==1 {
+            FilesClipboard::Single(ClipboardEntry {directory:endpoint.directory().clone(),source:sources[0].clone(),
+                generation:self.clipboard_generation.wrapping_add(1)})
+        } else {FilesClipboard::Batch(BatchClipboard {directory:endpoint.directory().clone(),sources})};
+        // Never advertise external-volume Cut to foreign applications. They
+        // only receive a normal copy offer; the move intent exists solely in
+        // the local, exact Files snapshot.
+        if self.publish_files(clip,false) {
+            self.clipboard_generation=self.clipboard_generation.wrapping_add(1);
+            self.cross_clipboard=Some(cross_copy::Clipboard {endpoint,sources:internal_sources,cut});
+            self.local_cut=cut;
+            self.set_mutation_notice(if cut {"volume-cut-ready"} else {"volume-copy-ready"},
+                if cut {"Файлы готовы к явному переносу на другой том"} else {"Готово к вставке на другой том или домой"},false);
+            if self.trace {
+                println!("files volume clipboard ready");
+                if cut {println!("files volume clipboard cut ready");}
+            }
+        }
+    }
+
+    fn try_cross_copy(&mut self, moving: bool) -> bool {
+        let cross_route = self.browser.in_storage()
+            || self.cross_clipboard.as_ref().is_some_and(|c|c.endpoint.is_volume());
+        if !cross_route { return false; }
+        if !self.focused || !self.system_clip.local_permitted() || self.session_quit_busy()
+            || self.selection_is_multiple() || self.browser.in_trash() {
+            return true;
+        }
+        let Some(mut clip) = self.cross_clipboard.clone() else {
+            self.set_mutation_notice("volume-copy-refused","Сначала скопируйте файлы в Files",true);
+            return true;
+        };
+        let explicit_move=moving || self.local_cut || clip.cut;
+        if explicit_move && !clip.sources.iter().all(|source|source.can_drag()) {
+            self.set_mutation_notice("volume-move-refused","Невозможно безопасно перенести выбранные объекты; оригиналы сохранены",true);
+            return true;
+        }
+        if explicit_move && !clip.endpoint.writable_hint() {
+            self.set_mutation_notice("volume-move-readonly","Для переноса подключите исходный USB для записи",true);
+            return true;
+        }
+        clip.cut=explicit_move;
+        let Some(target) = self.browser.transfer_endpoint() else {
+            self.set_mutation_notice("volume-copy-refused","Откройте папку назначения",true);
+            return true;
+        };
+        if !target.writable_hint() {
+            self.set_mutation_notice("volume-readonly","Подключите USB для записи",true);
+            return true;
+        }
+        if self.cross_worker.as_ref().is_some_and(|worker|worker.request_interactive(clip,target)) {
+            self.cross_pending=true;
+            self.cross_move_generation=explicit_move.then_some(self.clipboard_generation);
+            self.cross_progress=(0,0);
+            self.cross_status=Some(((if explicit_move {"Проверенный перенос… Esc отменяет"} else {"Проверенное копирование… Esc отменяет"}).into(),false));
+            self.mutation_notice=None;
+            self.dirty=true;
+            if self.trace {
+                if explicit_move {println!("files volume move started");}
+                else {println!("files volume copy started");}
+            }
+        } else {
+            self.set_mutation_notice("volume-copy-unavailable","Копирование недоступно",true);
+        }
+        true
+    }
+
+    fn finish_cross_copy(&mut self, report: cross_copy::ResultSummary) {
+        self.clear_cross_conflict();
+        self.cross_pending=false;
+        self.refresh_requested=true;
+        let move_generation=self.cross_move_generation.take();
+        if report.moving {
+            // Clear only the exact still-owned clipboard that initiated a
+            // fully confirmed move; leave replacements and all partial
+            // transfers untouched.
+            let full=report.moved==report.total && report.copied==report.total
+                && report.failure.is_none() && report.recovery.is_none();
+            if full && move_generation==Some(self.clipboard_generation)
+                && self.cross_clipboard.is_some() && self.system_clip.local_permitted() {
+                self.clipboard=None;
+                self.clear_owned_file_offer();
+            }
+            let reason=match report.failure {
+                None if full=>"Перенос подтверждён",
+                None if report.failure.is_none()&&report.recovery.is_none()&&report.moved+report.skipped==report.total&&report.copied==report.moved=>"Перенос завершён с пропусками",
+                None=>"Проверьте оставшийся результат",
+                Some(cross_copy::Failure::Cancelled)=>"Перенос отменён",
+                Some(cross_copy::Failure::NoSpace)=>"Недостаточно места",
+                Some(cross_copy::Failure::RecoveryRequired)=>"Требуется восстановление источника",
+                Some(cross_copy::Failure::File(error))=>match error {
+                    Outcome::AlreadyExists=>"Имя уже занято",
+                    Outcome::NeedsVerification=>"Проверьте обе папки",
+                    Outcome::SourceChanged|Outcome::DirectoryChanged=>"Файл или том изменился",
+                    Outcome::PermissionDenied=>"Нет доступа",
+                    Outcome::Unsupported=>"Файловая система или метаданные не поддерживаются",
+                    Outcome::Busy=>"Файл занят",
+                    _=>"Перенос остановлен",
+                },
+            };
+            let mut status=format!("Перенесено {}/{} · Пропущено {} · Сохранено с новым именем {} · {}",report.moved,report.total,report.skipped,report.kept_both,reason);
+            if let Some(path)=report.recovery.as_ref() {
+                // Preserve full escaped path in status for a future modal,
+                // plus local trace only. Never claim this is disposable.
+                status.push_str(&format!(" · Восстановление: {:?}",path));
+                if self.trace {println!("files volume move recovery={:?}",path);}
+            }
+            let expected=report.failure.is_none()&&report.recovery.is_none()&&report.moved+report.skipped==report.total&&report.copied==report.moved;
+            self.cross_status=Some((status,!expected));
+            if self.trace {println!("files volume move complete={}/{} copied={} failure={:?} skipped={} kept={}",report.moved,report.total,report.copied,report.failure,report.skipped,report.kept_both);}
+        } else {
+            let reason=match report.failure {
+                None=>"Оригиналы сохранены",
+                Some(cross_copy::Failure::Cancelled)=>"Отменено; оригиналы сохранены",
+                Some(cross_copy::Failure::NoSpace)=>"Недостаточно места; оригиналы сохранены",
+                Some(cross_copy::Failure::RecoveryRequired)=>"Требуется проверка",
+                Some(cross_copy::Failure::File(error))=>match error {
+                    Outcome::AlreadyExists=>"Имя уже занято; оригиналы сохранены",
+                    Outcome::NeedsVerification=>"Проверьте результат; оригиналы сохранены",
+                    Outcome::SourceChanged|Outcome::DirectoryChanged=>"Файл или том изменился; оригиналы сохранены",
+                    Outcome::PermissionDenied=>"Нет доступа; оригиналы сохранены",
+                    _=>"Копирование остановлено; оригиналы сохранены",
+                },
+            };
+            self.cross_status=Some((format!("Скопировано {}/{} · Пропущено {} · Сохранено с новым именем {} · {}",report.copied,report.total,report.skipped,report.kept_both,reason),report.failure.is_some()));
+            if self.trace {println!("files volume copy complete={}/{} failure={:?} skipped={} kept={}",report.copied,report.total,report.failure,report.skipped,report.kept_both);}
+        }
+        self.dirty=true;
+    }
+
     fn copy_selected_entry(&mut self, cut: bool) {
+        if self.browser.in_storage() { self.capture_storage_clipboard(cut); return; }
+        if self.selection_is_multiple() && self.cross_worker.is_some() && !cut && self.batch_copy_candidate().is_none() {
+            self.capture_storage_clipboard(false);
+            return;
+        }
         if self.selection_is_multiple() {
             let Some(batch) = self.batch_copy_candidate() else {
                 self.set_mutation_notice(
@@ -1374,11 +1932,9 @@ impl App {
         if let Some(mut entry) = self.copy_candidate(index) {
             let folder = entry.source.can_copy_folder();
             if cut && folder {
-                self.set_mutation_notice(
-                    "clipboard-refused",
-                    "Папку можно скопировать, но пока нельзя вырезать",
-                    true,
-                );
+                // Only the verified cross-volume worker handles folder
+                // Cut. Ordinary same-volume paste remains separately gated.
+                self.capture_storage_clipboard(true);
                 return;
             }
             let next = self.clipboard_generation.wrapping_add(1);
@@ -1933,6 +2489,14 @@ impl App {
     }
 
     fn begin_selected_rename(&mut self) {
+        if self.selection_is_multiple() && !self.browser.in_storage() {
+            self.open_batch_rename();
+            return;
+        }
+        if self.browser.in_storage() {
+            self.set_mutation_notice("storage-readonly", "Изменения томов пока недоступны", true);
+            return;
+        }
         if let Some(index) = self.selected_model() {
             self.begin_inline_edit(index, false);
         }
@@ -2112,6 +2676,26 @@ impl App {
                 self.trash_error(error, false);
             }
             (MutationIntent::Restore(_), error) => self.trash_error(error, true),
+            (MutationIntent::EmptyTrash, error) => {
+                if let Some(report) = reply.trash_empty {
+                    let failed = report.failure.is_some() || report.removed != report.requested;
+                    if self.trace {
+                        println!("files trash empty removed={} requested={} outcome={:?}", report.removed, report.requested, error);
+                    }
+                    self.set_mutation_notice(
+                        if failed { "empty-incomplete" } else { "empty-done" },
+                        if failed { "Корзина очищена не полностью. Проверьте оставшиеся записи" }
+                        else { "Подтверждённые записи удалены" },
+                        failed,
+                    );
+                    if self.browser.in_trash() {
+                        self.trash_list_requested = true;
+                        self.trash_list_warning = failed;
+                    }
+                } else {
+                    self.trash_error(error, false);
+                }
+            },
             (_, error) => self.mutation_error(error),
         }
     }
@@ -2570,6 +3154,7 @@ impl App {
     }
     fn dismiss_context(&mut self) {
         self.context_target = None;
+        self.context_tags = None;
         self.context_batch = None;
         if self.context.take().is_some() {
             self.pressed = None;
@@ -2583,7 +3168,18 @@ impl App {
     }
 
     fn open_context(&mut self, hit: Option<Hit>, point: (f64, f64)) {
+        if self.storage_pending { return; }
         use veyra_shell::FileContextMenuKind as Kind;
+        if self.browser.in_storage() {
+            if let Some(Hit::Entry(visible)) = hit {
+                if let Some(index) = self.visible().get(visible).copied() {
+                    self.selection.replace(ItemId(self.browser.entries[index].key.clone()));
+                    self.selection_changed();
+                    self.open_entry_panel(index, true);
+                }
+            }
+            return;
+        }
         if matches!(hit, Some(Hit::Grid | Hit::List)) && !self.browser.in_trash() {
             self.action(Hit::More, 0);
             return;
@@ -2594,7 +3190,8 @@ impl App {
                     self.dismiss_context();
                     return;
                 };
-                let kind = if self.browser.in_trash() {
+                let kind = if self.browser.in_collection(){Kind::Collection}
+                else if self.browser.in_trash() {
                     Kind::Trash
                 } else if self.browser.entries[model_index].folder {
                     Kind::Folder
@@ -2603,6 +3200,7 @@ impl App {
                 };
                 (kind, Some(index), Some(model_index))
             }
+            None if self.browser.in_collection()=>{self.dismiss_context();return;}
             None if self.layout().contains_contents(point) => {
                 let kind = match (self.browser.in_trash(), self.style) {
                     (false, ViewStyle::Grid) => Kind::BlankGrid,
@@ -2637,12 +3235,16 @@ impl App {
                 }
             }
             Kind::BlankGrid | Kind::BlankList => self.can_paste_entry(),
-            Kind::Trash | Kind::TrashBlankGrid | Kind::TrashBlankList => false,
+            Kind::Collection | Kind::Trash | Kind::TrashBlankGrid | Kind::TrashBlankList => false,
         };
+        let cross_route = self.browser.in_storage() || self.cross_clipboard.as_ref().is_some_and(|c|c.endpoint.is_volume());
         let move_enabled = clipboard_enabled
+            && self.cross_clipboard.as_ref().is_none_or(|c|
+                c.sources.iter().all(|source| if cross_route {source.can_drag()} else {source.can_copy_file()})
+                    && (!c.endpoint.is_volume() || c.endpoint.writable_hint()))
             && self.system_clip.local_permitted()
             && matches!(kind, Kind::BlankGrid | Kind::BlankList)
-            && (matches!(&self.clipboard, Some(FilesClipboard::Single(entry)) if entry.source.can_copy_file())
+            && (matches!(&self.clipboard, Some(FilesClipboard::Single(entry)) if entry.source.can_copy_file() || (cross_route && entry.source.can_copy_folder()))
                 || matches!(&self.clipboard, Some(FilesClipboard::Batch(_))));
         let selected_batch = if multi_selection && matches!(kind, Kind::File | Kind::Trash) {
             self.selected_file_batch()
@@ -2654,10 +3256,15 @@ impl App {
             && self.copy_group.is_none()
             && (!multi_selection || selected_batch.is_some())
             && target.is_some_and(|index| match kind {
-                Kind::File => self.trash_candidate(index).is_some(),
+                Kind::File | Kind::Folder => self.trash_candidate(index).is_some(),
                 Kind::Trash => self.browser.entries[index].trash.is_some(),
                 _ => false,
             });
+        let tag_selection=target.and_then(|_|self.tag_selection());
+        let tag_masks=tag_selection.as_ref().and_then(|(d,ss)|{
+            self.organizer.tags.reload().ok()?;
+            self.organizer.tags.selection_masks(d,ss).ok()
+        });
         let context = FileContext {
             kind,
             clipboard_enabled,
@@ -2665,6 +3272,17 @@ impl App {
             move_enabled,
             multi_selection,
             batch_copy,
+            batch_rename_enabled: !self.session_quit_busy() && self.browser.operation_dir.is_some()
+                && self.workflows.rename_worker.is_some() && (2..=64).contains(&self.selection.len())
+                && self.visible().into_iter().filter(|i|self.selection.contains(&self.browser.entries[*i].key)
+                    && self.browser.entries[*i].source.is_some()).count()==self.selection.len(),
+            recursive_search_enabled: !self.session_quit_busy() && self.browser.watch_dir().is_some() && self.workflows.search_worker.is_some(),
+            empty_trash_enabled: !self.session_quit_busy() && self.browser.in_trash() && !self.trash_list_warning && !self.trash_list_requested && !self.browser.entries.is_empty(),
+            tags_enabled:tag_masks.is_some(),
+            open_with_enabled:target.is_some_and(|index|self.open_with_candidate(index).is_some()),
+            tag_mask:tag_masks.map_or(0,|m|m.0),
+            tag_mixed_mask:tag_masks.map_or(0,|m|m.1&!m.0),
+            favorite_enabled: target.is_some_and(|index|self.favorite_candidate(index).is_some()),
             anchor: point,
             hovered: None,
             pressed: None,
@@ -2680,6 +3298,7 @@ impl App {
         self.last_click = None;
         self.context_batch = selected_batch;
         self.context_target = target.map(|index| ItemId(self.browser.entries[index].key.clone()));
+        self.context_tags=tag_selection.filter(|_|tag_masks.is_some());
         self.context = Some(context);
         self.dirty = true;
         if self.trace {
@@ -2690,6 +3309,7 @@ impl App {
                 Kind::File => "file",
                 Kind::Folder => "folder",
                 Kind::Trash => "trash",
+                Kind::Collection=>"collection",
                 Kind::TrashBlankGrid => "trash-blank-grid",
                 Kind::TrashBlankList => "trash-blank-list",
                 Kind::BlankGrid => "blank-grid",
@@ -2726,7 +3346,15 @@ impl App {
         // can inherit the activation.
         let captured = self.context_target.take();
         let captured_batch = self.context_batch.take();
+        let captured_tags=self.context_tags.take();
         self.dismiss_context();
+        if matches!(item,Item::Tags|Item::TagColor(0..=6)) {
+            if ctx.tags_enabled && let Some(snapshot)=captured_tags{
+                if item==Item::Tags {self.open_tags_snapshot(snapshot);if self.trace{println!("files context menu action=tags");}}
+                else if let Item::TagColor(color)=item {self.apply_tag_snapshot(snapshot,color,ctx.tag_mask&(1<<color)==0);if self.trace{println!("files context menu action=tag-color");}}
+            }
+            return;
+        }
         if ctx.multi_selection
             && ctx.trash_enabled
             && matches!(
@@ -2753,6 +3381,12 @@ impl App {
             }
             return;
         }
+        if item==Item::Rename && ctx.multi_selection {
+            if ctx.batch_rename_enabled && self.selection_is_multiple() && captured.as_ref().is_some_and(|id|self.selection.contains(&id.0)){
+                self.open_batch_rename();if self.trace{println!("files context menu action=batch-rename");}
+            }
+            return;
+        }
         if (ctx.multi_selection || self.selection_is_multiple())
             && (matches!(ctx.kind, Kind::File | Kind::Folder | Kind::Trash)
                 || matches!(item, Item::Paste | Item::Move))
@@ -2764,7 +3398,7 @@ impl App {
                 .filter(|&index| self.browser.entries[index].key == key.0)
         });
         let label = match (ctx.kind, item, target) {
-            (Kind::File, Item::Trash, Some(index)) => {
+            (Kind::File | Kind::Folder, Item::Trash, Some(index)) => {
                 self.trash_file(index);
                 "trash"
             }
@@ -2796,6 +3430,10 @@ impl App {
                 self.paste_intent(true);
                 "move"
             }
+            (Kind::Collection,Item::Open,Some(index))=>{self.open_collection_entry(index,false);"collection-open"}
+            (Kind::Collection,Item::RevealInFolder,Some(index))=>{self.open_collection_entry(index,true);"collection-reveal"}
+            (Kind::Collection,Item::Preview,Some(index))=>{self.collection_preview(index);"collection-preview"}
+            (Kind::File, Item::OpenWith, Some(index)) if ctx.open_with_enabled=>{self.open_with_menu(index);"open-with"}
             (Kind::File, Item::Open, Some(index)) => {
                 self.open_regular_file(index);
                 "file-open"
@@ -2846,6 +3484,9 @@ impl App {
                 self.focus_folder_search();
                 "folder-search"
             }
+            (Kind::TrashBlankGrid | Kind::TrashBlankList, Item::EmptyTrash, None) if ctx.empty_trash_enabled => {self.open_empty_trash();"empty-trash"}
+            (Kind::BlankGrid | Kind::BlankList, Item::RecursiveSearch, None) if ctx.recursive_search_enabled => {self.open_recursive_search();"recursive-search"}
+            (Kind::Folder, Item::Favorite, Some(index)) if ctx.favorite_enabled => {self.open_favorites(Some(index));"favorite"}
             _ => return,
         };
         if self.trace {
@@ -2899,6 +3540,13 @@ impl App {
     }
 
     fn open_entry_panel(&mut self, index: usize, details: bool) {
+        if self.browser.in_collection(){
+            if details {
+                if self.resolve_collection_row(index).is_ok(){self.stop_video_preview();self.more_open=false;self.preview=Some(index);self.details=true;self.quicklook=None;self.dirty=true;}
+                else{self.set_mutation_notice("collection-refused","Объект изменился или недоступен",true);}
+            }else{self.collection_preview(index);}
+            return;
+        }
         if self.browser.in_trash()
             || (if details {
                 self.selected_model() != Some(index)
@@ -2906,6 +3554,10 @@ impl App {
                 !self.quick_look_indices().contains(&index)
             })
         {
+            return;
+        }
+        if details && self.browser.entries.get(index).is_some_and(|e|e.source.is_some()) {
+            if !self.open_workflow_info(index) {self.set_mutation_notice("info-unavailable","Сведения недоступны",true);}
             return;
         }
         self.stop_video_preview();
@@ -2918,7 +3570,12 @@ impl App {
             worker.cancel_pending();
         }
         if !details {
-            if let (Some((root, parts)), Some(worker)) = (
+            if let (Some((volume, parts, directory, source)), Some(worker)) = (
+                self.browser.storage_preview_target(index), self.preview_worker.as_ref(),
+            ) {
+                worker.request_storage(self.preview_generation, volume, parts, directory, source);
+                self.set_preview_content(preview::PreviewContent::Loading);
+            } else if let (Some((root, parts)), Some(worker)) = (
                 self.browser.regular_file_target(index),
                 self.preview_worker.as_ref(),
             ) {
@@ -3000,23 +3657,49 @@ impl App {
         self.preview_generation = self.preview_generation.wrapping_add(1);
         self.quicklook = None;
         self.more_open = false;
+        self.toolbar_sort_open = false;
         self.preview = None;
         self.hover = None;
         self.dirty = true;
     }
     fn action(&mut self, hit: Hit, time: u32) {
+        if self.storage_pending || self.cross_pending || self.workflows.executing { return; }
         match hit {
+            Hit::Storage(action) => self.begin_storage_action(action),
+            Hit::CrossCopy => self.copy_selected_entry(false),
+            Hit::CrossPaste => self.paste_intent(false),
+            Hit::Tab(id) => self.switch_tab(id),
+            Hit::CloseTab(id) => self.close_tab(id),
+            Hit::NewTab => self.new_tab(),
+            Hit::ManageFavorites => self.open_favorites(None),
+            Hit::Favorite(index) => self.open_favorite_index(index),
+            Hit::TagCollection(color)=>self.open_tag_collection(color),
+            Hit::SmartFolder(index)=>self.open_smart_index(index),
+            Hit::ManageSmartFolders=>self.open_smart_manager(),
+            Hit::SidebarSection(section)=>{self.sidebar_state.toggle(section);let collapsed=self.sidebar_state.collapsed_mask()&section.bit()!=0;self.sidebar_scroll=self.layout().sidebar_scroll();self.dirty=true;if self.trace{println!("files sidebar section={section:?} collapsed={collapsed}");}}
             Hit::More => {
                 if self.browser.in_trash() {
                     return;
                 }
                 self.preview = None;
                 self.more_open = !self.more_open;
+                self.toolbar_sort_open = false;
                 self.last_click = None;
                 self.dirty = true;
                 if self.trace {
                     println!("more={}", self.more_open);
                 }
+            }
+            Hit::ToolbarSort => {
+                if self.browser.in_trash() {return;}
+                self.close_panel();
+                self.more_open=true;
+                self.toolbar_sort_open=true;
+                self.last_click=None;
+                if self.trace {println!("files toolbar sort open");}
+            }
+            Hit::ToolbarTags => {
+                if let Some(snapshot)=self.tag_selection(){self.open_tags_snapshot(snapshot);}
             }
             Hit::Preview => self.start_quick_look(),
             Hit::PreviewPrevious => self.step_quick_look(-1),
@@ -3070,7 +3753,11 @@ impl App {
                     _ => (ViewStyle::Gallery, "gallery"),
                 };
                 self.style = style;
+                let preference_saved = self.browser.set_folder_style(style).is_ok();
                 self.reset();
+                if !preference_saved {
+                    self.set_mutation_notice("view-preference", "Режим применён, настройки не сохранены", true);
+                }
                 if matches!(style, ViewStyle::Gallery) && self.selection.len() == 0 {
                     if let Some(first) = self.visible_ids().first() {
                         self.selection.replace(first.clone());
@@ -3118,14 +3805,28 @@ impl App {
                     Sidebar::Desktop => Some("Desktop"),
                     Sidebar::Documents => Some("Documents"),
                     Sidebar::Downloads => Some("Downloads"),
+                    Sidebar::Locations => {
+                        self.browser.go_locations();
+                        self.nav();
+                        return;
+                    }
                     Sidebar::Trash => {
                         self.browser.go_trash();
                         self.nav();
                         return;
                     }
                 };
-                self.browser.go(part.into_iter().map(Into::into).collect());
+                self.browser.go_home(part.into_iter().map(Into::into).collect());
                 self.nav();
+            }
+            Hit::Group(group) => {
+                let persisted=self.browser.set_group(group).is_ok();
+                self.reset();
+                if let Some(lead)=self.selection.lead().and_then(|lead|self.visible_ids().iter().position(|item|item==lead)) {
+                    self.set_scroll(self.layout().reveal_entry_scroll(lead));
+                }
+                if !persisted {self.set_mutation_notice("view-preference","Группировка применена, настройки не сохранены",true);}
+                if self.trace{println!("files group={group:?} sections={}",self.browser.group_sections(&self.visible()).len());}
             }
             Hit::Sort(key) => {
                 self.browser.toggle_sort(key);
@@ -3207,17 +3908,16 @@ impl App {
             && (matches!(self.style, ViewStyle::Column | ViewStyle::Gallery)
                 || veyra_ui::colloid_icons::enabled())
         {
-            self.browser
-                .operation_dir
-                .as_ref()
-                .map_or_else(Vec::new, |directory| {
-                    indices
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(visible, &i)| {
-                            let box2 = layout.visible_thumbnail_box(visible)?;
-                            let entry = &self.browser.entries[i];
-                            let source = entry.source.as_ref()?;
+            indices
+                .iter()
+                .enumerate()
+                .filter_map(|(visible, &i)| {
+                    let box2 = layout.visible_thumbnail_box(visible)?;
+                    let entry = &self.browser.entries[i];
+                    // Only read-only thumbnail worker; proof parent and source
+                    // are exact observed metadata and are revalidated by decode.
+                    let (directory,source)=self.browser.operation_dir.as_ref().zip(entry.source.as_ref())
+                        .or_else(||entry.collection.as_ref().map(|p|(p.parent(),p.source())))?;
                             let mut width = (box2.w * scale as f32).round() as u32;
                             let mut height = (box2.h * scale as f32).round() as u32;
                             if matches!(self.style, ViewStyle::Column | ViewStyle::Gallery) {
@@ -3230,7 +3930,6 @@ impl App {
                         })
                         .take(32)
                         .collect()
-                })
         } else {
             Vec::new()
         };
@@ -3267,13 +3966,13 @@ impl App {
                 }
             })
             .collect();
-        let title = self
-            .browser
-            .error
-            .clone()
-            .unwrap_or_else(|| self.browser.title());
+        let title = if self.browser.in_storage()||self.browser.in_collection() { self.browser.title() } else {
+            self.browser.error.clone().unwrap_or_else(|| self.browser.title())
+        };
         let location = if self.browser.in_trash() {
             Sidebar::Trash
+        } else if self.browser.in_storage() {
+            Sidebar::Locations
         } else {
             match self.browser.path().first().and_then(|p| p.to_str()) {
                 Some("Desktop") => Sidebar::Desktop,
@@ -3300,6 +3999,7 @@ impl App {
         } else {
             Vec::new()
         };
+        let collection_note=self.collection_note();
         let state = view::ViewState {
             dark: self.dark,
             focused: self.focused,
@@ -3331,8 +4031,14 @@ impl App {
                     stopping: group.stop,
                 })
             }),
-            open_status: self
-                .drag_footer()
+            open_status: self.cross_status.as_ref().map(|(text,warn)|view::FooterStatus {text,warn:*warn})
+                .or_else(||self.drag_footer())
+                .or_else(||self.browser.in_collection().then_some(()).and_then(|_|{
+                    let selected=self.selected_model().is_some();
+                    if selected&&self.mutation_notice.is_none_or(|n|!n.warn)&&self.open_feedback.is_none(){
+                        collection_note.as_deref().map(|text|view::FooterStatus{text,warn:self.browser.listing_incomplete})
+                    }else{None}
+                }))
                 .or_else(|| {
                     self.mutation_notice.map(|notice| view::FooterStatus {
                         text: notice.text,
@@ -3349,9 +4055,28 @@ impl App {
                     self.copy_summary
                         .as_ref()
                         .map(|(text, warn)| view::FooterStatus { text, warn: *warn })
-                }),
+                })
+                .or_else(|| collection_note.as_deref().map(|text|view::FooterStatus{text,warn:self.browser.error.is_some()||self.browser.listing_incomplete}))
+                .or_else(|| self.browser.listing_incomplete.then_some(view::FooterStatus {
+                    text: "Список неполный: предел или ошибка чтения",
+                    warn: true,
+                }))
+                .or_else(|| (self.browser.in_storage() && self.browser.error.is_some()).then_some(view::FooterStatus {
+                    text: "Накопитель или папка недоступны", warn: true,
+                }))
+                .or_else(|| self.browser.in_storage().then_some(view::FooterStatus {
+                    text: if self.browser.in_locations() {
+                        match self.selected_model().and_then(|i| self.browser.storage_volume(i)) {
+                            Some(volume) if !volume.browsable() => "Том не смонтирован",
+                            Some(_) => "Подключённый том",
+                            None => "Накопители · двойной щелчок для просмотра",
+                        }
+                    } else if self.browser.storage_writable() { "Подключён для записи · Ctrl+C / Ctrl+V" }
+                    else { "Только чтение · Ctrl+C для копирования" },
+                    warn: false,
+                })),
             panel: if self.more_open {
-                Some(view::Panel::More)
+                Some(if self.toolbar_sort_open {view::Panel::Sort} else {view::Panel::More})
             } else {
                 self.preview
                     .and_then(|i| self.browser.entries.get(i))
@@ -3376,6 +4101,7 @@ impl App {
         if let Some(hit) = self.drag_target_hit() {
             layout.paint_drop_indicator(&mut image, hit, scale, self.dark, self.alt);
         }
+        if let Some(gap)=self.favorite_drop_gap(){layout.paint_favorite_drop(&mut image,gap,scale);}
         if let Some((point, art, count)) = self.drag_ghost() {
             layout.paint_drag_ghost(
                 &mut image,
@@ -3398,6 +4124,14 @@ impl App {
                 menu,
                 &mut self.context_backdrop,
             );
+        }
+        if let Some(p)=&self.cross_conflict{workflow_panel::paint(&mut image,self.size,scale,self.dark,&self.fonts,&p.card);}
+        if let Some(a)=&self.open_with.active{workflow_panel::paint(&mut image,self.size,scale,self.dark,&self.fonts,&a.card);}
+        if let Some(active) = &self.organizer.active {
+            workflow_panel::paint(&mut image, self.size, scale, self.dark, &self.fonts, &active.card);
+        }
+        if let Some(active) = &self.workflows.active {
+            workflow_panel::paint(&mut image, self.size, scale, self.dark, &self.fonts, &active.card);
         }
         let (buffer, canvas) = self.pool.create_buffer(
             pw as i32,
@@ -3635,6 +4369,9 @@ impl KeyboardHandler for App {
         self.cancel_drop();
         self.cancel_protocol_drag();
         self.stop_video_preview();
+        self.close_workflow();
+        self.close_organizer();
+        self.close_open_with();
         self.focused = false;
         self.system_clip.serial = None;
         self.copy_pressed = None;
@@ -3657,7 +4394,23 @@ impl KeyboardHandler for App {
             return;
         }
         self.system_clip.serial = Some(serial);
+        if self.cross_conflict_key(&event){return;}
+        if self.open_with_key(&event)||self.organizer_key(&event) || self.workflow_key(&event) { return; }
         let key = event.keysym;
+        if self.ctrl && self.shift && matches!(key,Keysym::o|Keysym::O){if let Some(i)=self.selected_model(){self.open_with_menu(i);}return;}
+        if self.ctrl && self.shift && matches!(key,Keysym::s|Keysym::S){self.open_smart_manager();return;}
+        if self.ctrl && self.shift && matches!(key,Keysym::g|Keysym::G){if let Some(snapshot)=self.tag_selection(){self.open_tags_snapshot(snapshot);}return;}
+        if self.ctrl && self.shift && matches!(key,Keysym::b|Keysym::B){self.open_favorites(self.selected_model());return;}
+        if key==Keysym::Delete && self.ctrl && self.shift && self.browser.in_trash() {self.open_empty_trash();return;}
+        if self.storage_pending { return; }
+        if self.cross_pending {
+            if key==Keysym::Escape {
+                if let Some(worker)=&self.cross_worker {worker.cancel();}
+                self.cross_status=Some(((if self.cross_move_generation.is_some() {"Остановка переноса…"} else {"Остановка копирования…"}).into(),false));
+                self.dirty=true;
+            }
+            return;
+        }
         if self.wayland_drag.busy(){
             if key==Keysym::Escape {self.cancel_protocol_drag();}
             return;
@@ -3695,6 +4448,21 @@ impl KeyboardHandler for App {
             return;
         }
         if self.more_open || self.preview.is_some() {
+            if self.more_open && self.toolbar_sort_open && !(self.ctrl||self.alt||self.logo) {
+                let keys=[Hit::Sort(model::SortKey::Name),Hit::Sort(model::SortKey::Modified),
+                    Hit::Sort(model::SortKey::Kind),Hit::Sort(model::SortKey::Size),
+                    Hit::Group(model::GroupKey::None),Hit::Group(model::GroupKey::Name),
+                    Hit::Group(model::GroupKey::Kind),Hit::Group(model::GroupKey::Modified),Hit::Group(model::GroupKey::Size)];
+                let selected=match self.hover {Some(hit @ (Hit::Sort(_)|Hit::Group(_)))=>hit,
+                    _=>Hit::Sort(self.browser.sort_spec().key)};
+                let i=keys.iter().position(|hit|*hit==selected).unwrap_or(0);
+                match key {
+                    Keysym::Up=>{self.set_hover(Some(keys[(i+keys.len()-1)%keys.len()]));return;}
+                    Keysym::Down=>{self.set_hover(Some(keys[(i+1)%keys.len()]));return;}
+                    Keysym::Return|Keysym::KP_Enter=>{self.action(selected,0);return;}
+                    _=>{}
+                }
+            }
             if self.quick_look_position().is_some() && !(self.ctrl || self.alt || self.logo) {
                 match key {
                     Keysym::Left => {
@@ -3759,6 +4527,38 @@ impl KeyboardHandler for App {
                 if self.trace {
                     println!("files preview closed");
                 }
+            }
+            return;
+        }
+        if (self.ctrl || self.logo) && !self.alt {
+            if self.shift && matches!(key, Keysym::f | Keysym::F) {
+                self.open_recursive_search();
+                return;
+            }
+            if !self.shift && matches!(key, Keysym::i | Keysym::I) {
+                if let Some(index) = self.selected_model() { self.open_entry_panel(index, true); }
+                return;
+            }
+            if !self.shift && matches!(key, Keysym::t | Keysym::T) {
+                self.new_tab();
+                return;
+            }
+            if !self.shift && matches!(key, Keysym::w | Keysym::W) && self.browser.tabs().len() > 1 {
+                self.close_tab(self.browser.active_tab_id());
+                return;
+            }
+            if matches!(key, Keysym::Tab | Keysym::ISO_Left_Tab) {
+                self.cycle_tab(self.shift || key == Keysym::ISO_Left_Tab);
+                return;
+            }
+        }
+        if key == Keysym::F5 && !(self.ctrl || self.alt || self.logo || self.shift) {
+            if self.refresh_tag_collection(){return;}
+            if self.browser.collection().is_some_and(|l|matches!(l.id,model::CollectionId::Smart(_))){self.refresh_smart_collection();return;}
+            if self.browser.in_trash() {
+                self.trash_list_requested = true;
+            } else {
+                self.refresh_requested = true;
             }
             return;
         }
@@ -3829,14 +4629,27 @@ impl KeyboardHandler for App {
             Keysym::Escape => {
                 if self.search.take().is_some() {
                     self.reset();
+                } else if self.search_motion.active() || self.search_motion.fraction()>0. {
+                    // A second Esc during the dismissal is not an app-close.
+                    // Closing behavior returns when the capsule is at rest.
+                } else if self.browser.in_collection(){
+                    self.clear_selection();
                 } else if self.lifecycle.fd()<0 && self.wayland_drag.enabled() && self.session_quit_busy() {
                     self.set_mutation_notice("busy","Дождитесь завершения операции",true);
                 } else {
                     self.exit = true;
                 }
             }
+            Keysym::Delete if !self.shift && self.search.is_none() && !self.browser.in_trash()
+                && !self.selection_is_multiple() =>
+            {
+                if let Some(index) = self.selected_model() {
+                    self.trash_file(index);
+                }
+            }
             Keysym::F2 => self.begin_selected_rename(),
             Keysym::Return | Keysym::KP_Enter if self.search.is_none() => {
+                if self.browser.in_collection(){if let Some(index)=self.selected_model(){self.open_collection_entry(index,false);}return;}
                 self.begin_selected_rename();
             }
             Keysym::Page_Down => self.set_scroll(self.scroll + 160.),
@@ -3847,6 +4660,12 @@ impl KeyboardHandler for App {
                     && self.search.is_none()
                     && !self.browser.in_trash()
                 {
+                    if key == Keysym::Left && self.browser.in_storage()
+                        && !self.browser.in_locations() && self.browser.path().is_empty() {
+                        self.browser.go_locations();
+                        self.nav();
+                        return;
+                    }
                     if key == Keysym::Left && !self.browser.path().is_empty() {
                         let mut path = self.browser.path().to_vec();
                         if let Some(child) = path.pop() {
@@ -3883,8 +4702,11 @@ impl KeyboardHandler for App {
                         .selection
                         .lead()
                         .and_then(|lead| visible.iter().position(|item| item == lead));
-                    let next =
-                        current.map_or(0, |i| (i as isize + d).clamp(0, n as isize - 1) as usize);
+                    let next=current.map_or(0,|i|{
+                        if self.style==ViewStyle::Grid&&matches!(key,Keysym::Up|Keysym::Down){
+                            self.layout().vertical_neighbor(i,key==Keysym::Down)
+                        }else{(i as isize+d).clamp(0,n as isize-1) as usize}
+                    });
                     if let Some(target) = visible.get(next) {
                         self.last_click = None;
                         if self.shift {
@@ -3980,6 +4802,9 @@ impl PointerHandler for App {
             if &event.surface != self.window.wl_surface() {
                 continue;
             }
+            self.toolbar_pointer=if matches!(event.kind,PointerEventKind::Leave{..}) || event.position.1>=veyra_ui::HEADER_HEIGHT as f64 {None}else{Some(event.position)};
+            if self.cross_conflict_pointer(event){continue;}
+            if self.open_with_pointer(event)||self.organizer_pointer(event) || self.workflow_pointer(event) { continue; }
             if let Some((token, waiting)) = self.copy_conflict() {
                 let hit = self.layout().hit_copy_conflict(event.position);
                 match event.kind {
@@ -4162,7 +4987,7 @@ impl PointerHandler for App {
                     time,
                     ..
                 } => {
-                    if self.release_drop(hit) {
+                    if self.release_drop(hit,event.position) {
                         continue;
                     }
                     let blank = std::mem::take(&mut self.blank_pressed);
@@ -4185,7 +5010,7 @@ impl PointerHandler for App {
                         }
                     }
                 }
-                PointerEventKind::Axis { .. } if self.drag_armed() => {}
+                PointerEventKind::Axis { vertical,.. } if self.drag_armed() => { self.scroll_favorite_drag(event.position, if vertical.absolute!=0. {vertical.absolute}else{f64::from(vertical.discrete)*30.}); if layout.sidebar_contains(event.position)&&layout.sidebar_max_scroll()>0.{self.sidebar_state.show(std::time::Instant::now());self.dirty=true;} }
                 PointerEventKind::Axis { vertical, .. }
                     if matches!(self.quicklook, Some(preview::PreviewContent::Archive(_))) =>
                 {
@@ -4212,7 +5037,11 @@ impl PointerHandler for App {
                     } else {
                         f64::from(vertical.discrete) * 30.
                     };
-                    self.set_scroll(self.scroll + amount as f32);
+                    if layout.sidebar_contains(event.position)&&layout.sidebar_max_scroll()>0.{
+                        self.sidebar_scroll=(layout.sidebar_scroll()+amount as f32).clamp(0.,layout.sidebar_max_scroll());
+                        if amount!=0.{self.sidebar_state.show(std::time::Instant::now());}
+                        self.dirty=true;
+                    }else{self.set_scroll(self.scroll + amount as f32);}
                 }
                 _ => {}
             }

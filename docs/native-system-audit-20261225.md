@@ -1,0 +1,24 @@
+# Native system functionality pass — 25 December 2026
+
+Scope: local source changes and private test sessions only. No new ISO, full USB installation/reboot acceptance, GitHub push, actual host radio change, power action, host configuration change or primary DRM device opening. The desktop UI, Dock and Control Center artwork are unchanged.
+
+## Concrete gaps fixed
+
+1. **Wi-Fi:** Native Settings defaults to a temporary new join. A trusted installed native account, an exact AP and affirmative NetworkManager own-profile permission can explicitly select “Запомнить сеть”. NetworkManager stores its own user-scoped persistent profile (disk, autoconnect, secret flags permitting NM storage); the displayed secret is not stored by Veyra. Actual saved-profile readback is checked, ordinary Live/developer joins remain volatile. Installed password/PAM accounts can use their own profile permission without an admin prompt; passwordless scoped policy now authorizes own rather than unrestricted system profiles. See [network runtime](network-runtime.md).
+2. **Bluetooth:** Live now explicitly starts optional BlueZ (previously only installed system enabled it), provides its D-Bus alias, and exposes a bounded nonmutating daemon-readiness diagnostic. No discovery or pairing at startup, no dependency on physical adapter availability. UDisks and normal user PipeWire/WirePlumber remain optional.
+3. **Native desktop activation:** When a trusted root-installed active local Veyra desktop first opens (not pre-login, nested, or development), a bounded worker checks the exact private Wayland and account bus sockets, publishes only graphical session variables via the standard D-Bus/systemd helper. No secrets, DISPLAY, greetd socket, or arbitrary environment inherited. A private standalone D-Bus daemon genuinely activated a scratch process with these values. See [Arch helper manual](https://man.archlinux.org/man/dbus-update-activation-environment.1.en) and [labwc native-only activation approach](https://man.archlinux.org/man/labwc.1).
+4. **External system sleep:** Genuine logind PrepareForSleep worker and delay FD in installed-only session; retire guest input and submit completed opaque black KMS frame before releasing matched delay, or independent timeout max 1.2s. Resume restores secure state and re-arms, with bounded lost-signal fallback. No physical sleep or real inhibitor on developer host. See [native sleep design](native-sleep-delay-20261225.md).
+5. **Package/startup contract:** Verify system and per-user unit files and required executables in the isolated installed root before packaging, fail on missing units/helpers; Live package-list verification now includes genuine NM/BlueZ/UDisks/PipeWire/WirePlumber/D-Bus. Source/temporary-root tests validate the contract without building or touching host services.
+
+## Verification
+
+- 881 Rust workspace tests passed, 25 ignored, zero failures; offline workspace build, native DRM check and git diff --check passed.
+- 38 Python tests passed, including package contract (missing unit/helper and host alias refusal), real isolated D-Bus activation, offline installer safety, greeter, no-disks boot logic and update fixture. Shell syntax checked.
+- Final actual Xvfb Settings: Wi-Fi remember in four light/dark authorized/unauthorized scenarios; temporary default, explicit saved protected join, fixture reconnection, actual checkbox pixels; prior dark Wi-Fi, Bluetooth pairing and battery full regression; prior light audio/brightness shared readback round-trip. Native sleep state and FD tests and nested actual secure login/sleep/logout regressions both themes passed; native-only guards never armed in nested.
+- Read-only host inventory: NetworkManager/udisks2 and user PipeWire/WirePlumber/Pulse active; Bluetooth controller exists but daemon inactive, eDP connected, HDMI disconnected, Intel backlight/battery detected. No host service was started or stopped.
+- Fresh actual Settings test window PID 299569, compositor PID 299545, active XWayland window 764×590 and real read-only data source. Running Settings SHA-256 b39059f6540e29505b15e57112f2d46ce5df921cf86ab83c7cd320c39a2afeae matched build. Native activation and sleep inhibitor were not entered.
+
+Evidence: target/native-system-audit-1798208128/ (logs, wifi-final, radio-regression, audio-regression), target/files-audit-20261225/native-sleep-1798208157.
+
+## Remaining native gates
+Actual installed NetworkManager disk storage and reconnect after reboot; BlueZ adapter startup/pairing; real user-bus/systemd activation path, real logind delay authorization, hardware power and resume, post-suspend KMS; all await native acceptance. Native DRM currently supports a safe single selected connected display; physical multi-monitor arrangement / hotplug and changing resolutions are separate work. No claim that a new bootable artifact exists or these hardware cases have passed.

@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+set -u
+[[ $(id -u) == 1000 && -t 0 && $(cat /sys/class/tty/tty0/active) == tty1 && -f /opt/veyra/LIVE-PREVIEW.txt ]] || exit 1
+diagnostic=false
+if grep -Eq '(^| )veyra\.diagnostics=1( |$)' /proc/cmdline; then diagnostic=true; fi
+if [[ $diagnostic == false && -f /run/veyra-native-return/login && -O /run/veyra-native-return/login && ! -L /run/veyra-native-return/login ]]; then exec /usr/local/bin/veyra-live-session; fi
+while true; do
+    if [[ $diagnostic == true ]]; then printf '\nVeyraOS Live — hardware diagnostics (read-only)\n'; else printf '\nVeyraOS Live — graphical session unavailable\n'; fi
+    printf '1. Display, GPU and storage controllers\n2. Detected drives (read-only)\n3. Network devices (read-only)\n4. Boot and service status\n'
+    if [[ $diagnostic == false ]]; then printf '5. Retry graphical session\n'; else printf 'Installation is disabled in diagnostics. Reboot and choose normal Live to install.\n'; fi
+    printf 'No disk changes are made. Disconnect extra displays if necessary.\n> '
+    IFS= read -r choice || exit 1
+    case "$choice" in
+        1) /usr/bin/lspci -nnk | /usr/bin/grep -EA3 'VGA|3D controller|Display controller|RAID bus|SATA controller|Non-Volatile memory|Network controller|Ethernet controller' ;;
+        2) /usr/bin/lsblk -o NAME,SIZE,TYPE,TRAN,MODEL,FSTYPE,MOUNTPOINTS ;;
+        3) /usr/bin/nmcli device status; /usr/bin/rfkill list ;;
+        4) printf 'Kernel: '; /usr/bin/uname -r; /usr/bin/findmnt -rn -M /run/archiso/bootmnt -o FSTYPE,OPTIONS; /usr/bin/findmnt -rn -M /run/archiso/cowspace -o FSTYPE,SIZE,AVAIL 2>/dev/null || :; /usr/bin/systemctl is-active NetworkManager.service veyra-install-worker.service veyra-live.service || : ;;
+        5) if [[ $diagnostic == false ]]; then exec /usr/local/bin/veyra-live-session; else printf 'Reboot into normal Veyra Live first.\n'; fi ;;
+        *) printf 'Select a listed option.\n' ;;
+    esac
+done

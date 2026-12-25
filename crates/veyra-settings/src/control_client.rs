@@ -18,6 +18,7 @@ use veyra_ui::network_ipc::{
     PairPrompt, PairResponse, RadioAction, RadioRequest, RadioSnapshot, Secret, wipe,
 };
 pub(crate) use veyra_ui::system_control_ipc::DeviceKey;
+use veyra_ui::display_ipc::{DisplayRequest, DisplayState, DisplayStatus};
 use veyra_ui::system_control_ipc::{
     AckStatus, Action, AudioState, Command, Device, Endpoint, FD_ENV, Interest, Kind, LevelKind,
     MAX_PACKET, Request, Snapshot,
@@ -135,10 +136,29 @@ pub(crate) struct ControlState {
     pub failed: bool,
     pub radio: RadioSnapshot,
     pub radio_authoritative: bool,
+    pub display: DisplayState,
 }
 impl ControlState {
     fn writable(&self) -> bool {
-        self.connected && !self.busy && self.pending.is_none()
+        self.connected && !self.busy && self.pending.is_none() && self.display.trial.is_none()
+    }
+    pub fn can_display(&self, request: DisplayRequest) -> bool {
+        if !self.connected { return false; }
+        match request {
+            DisplayRequest::Apply { topology, config } => {
+                if !self.writable() { return false; }
+                let Some(catalog) = self.display.catalog.as_ref() else { return false; };
+                topology == catalog.topology && catalog.layout.is_none() && catalog.accepts(config)
+                    && catalog.current.is_some_and(|current| current.output == config.output && current != config)
+            }
+            DisplayRequest::ApplyLayout {topology,layout} => {
+                self.writable() && self.display.catalog.as_ref().is_some_and(|c|
+                    topology==c.topology && c.layout.is_some_and(|current|!crate::display_arrangement::same_layout(current,layout)) && c.accepts_layout(layout))
+            }
+            DisplayRequest::Keep { token } | DisplayRequest::Revert { token } => {
+                !self.busy && self.display.trial.as_ref().is_some_and(|trial|trial.token==token && trial.seconds>0)
+            }
+        }
     }
     pub fn can_radio(&self, action: RadioAction) -> bool {
         self.writable() && self.radio.pending.is_none() && action.available(&self.radio)
@@ -180,19 +200,41 @@ impl ControlState {
 enum FlightAction {
     Audio(ControlHit),
     Radio(RadioAction),
+    Display(DisplayRequest),
 }
 impl FlightAction {
     fn name(self) -> &'static str {
         match self {
             Self::Audio(hit) => hit.name(),
             Self::Radio(action) => action.name(),
+            Self::Display(request) => display_action_name(request),
         }
     }
     fn confirmed(self, snapshot: &Snapshot) -> bool {
         match self {
             Self::Audio(hit) => hit.action().confirmed(&snapshot.audio),
             Self::Radio(action) => action.confirmed(&snapshot.radio),
+            Self::Display(DisplayRequest::Apply { config, .. }) => {
+                snapshot.display.status == DisplayStatus::Applied
+                    && snapshot.display.trial.is_some()
+                    && snapshot.display.catalog.as_ref().and_then(|c|c.current)==Some(config)
+            }
+            Self::Display(DisplayRequest::ApplyLayout {layout,..}) => snapshot.display.status==DisplayStatus::Applied
+                && snapshot.display.trial.is_some()
+                && snapshot.display.catalog.as_ref().and_then(|c|c.layout).is_some_and(|actual|crate::display_arrangement::same_layout(actual,layout)),
+            Self::Display(DisplayRequest::Keep { .. }) => snapshot.display.trial.is_none()
+                && snapshot.display.status==DisplayStatus::Confirmed,
+            Self::Display(DisplayRequest::Revert { .. }) => snapshot.display.trial.is_none()
+                && snapshot.display.status==DisplayStatus::Reverted,
         }
+    }
+}
+pub(crate) fn display_action_name(action: DisplayRequest) -> &'static str {
+    match action {
+        DisplayRequest::Apply { .. } => "display-apply",
+        DisplayRequest::ApplyLayout { .. } => "display-layout",
+        DisplayRequest::Keep { .. } => "display-keep",
+        DisplayRequest::Revert { .. } => "display-revert",
     }
 }
 struct Flight {
@@ -392,6 +434,37 @@ impl ControlClient {
                 .as_ref()
                 .is_some_and(|s| s.generation == *generation)
         })
+    }
+    pub fn display_ready_generation(&self, request: DisplayRequest) -> Option<u64> {
+        if self.desired != Interest::Display || self.sent != Interest::Display
+            || self.flight.is_some() || self.slider.is_some() || !self.state.can_display(request) {
+            return None;
+        }
+        self.presented.filter(|generation|self.snapshot.as_ref().is_some_and(|s|s.generation==*generation))
+    }
+
+    pub fn commit_display(&mut self, request: DisplayRequest, generation: u64) -> bool {
+        if self.display_ready_generation(request)!=Some(generation) { return false; }
+        self.state.failed=false;
+        match self.send(Command::Display(request),generation) {
+            Ok(Some(sequence)) => {
+                self.flight=Some(Flight {sequence,action:FlightAction::Display(request),
+                    deadline:Instant::now()+ACK_TIMEOUT,cancelled:false});
+                self.state.busy=true;
+                self.presented=None;
+                if self.trace {println!("settings display request kind={} sequence={sequence} generation={generation}",display_action_name(request));}
+                true
+            }
+            Ok(None) => {
+                self.state.failed=true;
+                self.presented=None;
+                self.refresh_requested=true;
+                self.state.connected=false;
+                self.flush();
+                true
+            }
+            Err(_) => {self.disconnect();true}
+        }
     }
     pub fn mark_presented(&mut self) {
         self.presented = self
@@ -683,7 +756,7 @@ impl ControlClient {
         }
         self.cancel_slider("interest");
         if let Some(flight) = self.flight.as_mut() {
-            if matches!(flight.action, FlightAction::Radio(_)) {
+            if matches!(flight.action, FlightAction::Radio(_) | FlightAction::Display(_)) {
                 flight.cancelled = true;
             }
         }
@@ -1133,6 +1206,7 @@ impl ControlClient {
             snapshot.capabilities.allows(Kind::Brightness) && snapshot.audio.brightness.is_some();
         let old_failure = self.state.radio.failed;
         self.state.radio = snapshot.radio.clone();
+        self.state.display = snapshot.display.clone();
         self.state.radio_authoritative |=
             matches!(self.desired, Interest::Wifi | Interest::Bluetooth);
         if radio_finished {
@@ -1247,6 +1321,21 @@ impl ControlClient {
             snapshot.pending.map_or("none", Kind::name),
             snapshot.busy
         );
+        if self.desired == Interest::Display {
+            let current = snapshot.display.catalog.as_ref().and_then(|c|c.current);
+            println!("settings display snapshot generation={} status={:?} mode={} scale={} heads={} trial={} writable={} extended={}",
+                snapshot.generation,snapshot.display.status,
+                current.map_or(0,|c|c.mode),current.map_or(0,|c|c.scale_percent),
+                snapshot.display.catalog.as_ref().map_or(0,|c|c.heads.len()),
+                snapshot.display.trial.as_ref().map_or(0,|t|t.seconds),
+                snapshot.display.catalog.as_ref().is_some_and(|c|c.writable),
+                snapshot.display.catalog.as_ref().is_some_and(|c|c.extended));
+            if let Some(layout)=snapshot.display.catalog.as_ref().and_then(|c|c.layout){
+                let placements=layout.entries().map(|p| format!("{}:{}:{}:{}:{}",p.config.output,p.config.mode,p.config.scale_percent,p.x,p.y)).collect::<Vec<_>>().join(",");
+                println!("settings layout snapshot primary={} extended={} placements={placements}",layout.primary,layout.extended);
+            }
+
+        }
         let radio = &self.state.radio;
         let wifi = &radio.wifi;
         let bt = &radio.bluetooth;
@@ -1427,6 +1516,147 @@ mod tests {
             ..Default::default()
         }
     }
+    fn display_snapshot(generation:u64,mode:u32,scale:u16,writable:bool)->Snapshot {
+        use veyra_ui::display_ipc::*;
+        let mut snap=snapshot(generation);
+        snap.display=DisplayState {
+            catalog:Some(DisplayCatalog {
+                topology:9,
+                heads:vec![
+                    DisplayHead{id:1,label:"Test panel".into(),primary:true,active:true,current:Some(mode),
+                        modes:vec![DisplayMode{id:1,width:1920,height:1080,refresh_mhz:60000,preferred:true},
+                            DisplayMode{id:2,width:1920,height:1080,refresh_mhz:75000,preferred:false}]},
+                    DisplayHead{id:2,label:"Test mirror".into(),primary:false,active:true,current:Some(1),
+                        modes:vec![DisplayMode{id:1,width:1280,height:720,refresh_mhz:60000,preferred:true}]}
+                ],
+                current:Some(DisplayConfig{output:1,mode,scale_percent:scale}),
+                writable,extended:false,layout:None,
+            }),
+            trial:None,
+            status:DisplayStatus::Idle,
+        };
+        snap
+    }
+    #[test]
+    fn display_write_requires_presented_exact_topology_and_never_projects_proposal() {
+        use veyra_ui::display_ipc::*;
+        let (mut client,broker)=fixture();
+        assert!(client.set_interest(Interest::Display));
+        assert_eq!(receive(&broker).command,Command::Interest(Interest::Display));
+        let initial=display_snapshot(5,1,100,true);
+        assert!(publish(&broker,&mut client,&initial));
+        let target=DisplayConfig{output:1,mode:2,scale_percent:125};
+        let apply=DisplayRequest::Apply{topology:9,config:target};
+        assert!(!client.commit_display(apply,5));
+        client.mark_presented();
+        for rejected in [
+            DisplayRequest::Apply{topology:8,config:target},
+            DisplayRequest::Apply{topology:9,config:DisplayConfig{output:2,..target}},
+            DisplayRequest::Apply{topology:9,config:DisplayConfig{mode:99,..target}},
+            DisplayRequest::Apply{topology:9,config:DisplayConfig{scale_percent:110,..target}},
+            DisplayRequest::Keep{token:7},
+        ]{assert!(!client.commit_display(rejected,5));}
+        assert!(!client.commit_display(apply,4));
+        assert!(client.commit_display(apply,5));
+        let request=receive(&broker);
+        assert_eq!(request.command,Command::Display(apply));
+        // Pending request must not alter the actual readback.
+        assert_eq!(client.state.display,initial.display);
+        assert!(!client.commit_display(apply,5));
+        let mut applied=display_snapshot(6,2,125,true);
+        applied.display.status=DisplayStatus::Applied;
+        applied.display.trial=Some(DisplayTrial{token:17,seconds:15});
+        applied.ack=Some(Ack{sequence:request.sequence,status:AckStatus::Confirmed});
+        assert!(publish(&broker,&mut client,&applied));
+        assert_eq!(client.state.display,applied.display);
+        assert!(!client.state.can_set(ControlTarget::Brightness));
+        assert!(!client.state.can_display(DisplayRequest::Keep{token:18}));
+        assert!(!client.commit_display(DisplayRequest::Keep{token:17},6));
+        client.mark_presented();
+        // A ticking trial invalidates the previous frame's generation.
+        let mut next=applied.clone();next.generation=7;next.display.trial.as_mut().unwrap().seconds=14;next.ack=None;
+        assert!(publish(&broker,&mut client,&next));
+        assert!(!client.commit_display(DisplayRequest::Keep{token:17},6));
+        client.mark_presented();
+        assert!(client.commit_display(DisplayRequest::Keep{token:17},7));
+        let keep=receive(&broker);
+        assert_eq!(keep.command,Command::Display(DisplayRequest::Keep{token:17}));
+        let mut confirmed=display_snapshot(8,2,125,true);
+        confirmed.display.status=DisplayStatus::Confirmed;
+        confirmed.ack=Some(Ack{sequence:keep.sequence,status:AckStatus::Confirmed});
+        assert!(publish(&broker,&mut client,&confirmed));
+        assert!(client.state.display.trial.is_none());
+        assert_eq!(client.state.display,confirmed.display);
+    }
+    #[test]
+    fn layout_trial_rejects_legacy_and_confirms_reordered_readback() {
+        use veyra_ui::display_ipc::*;
+        let (mut client,broker)=fixture();
+        client.set_interest(Interest::Display);let _=receive(&broker);
+        let mut initial=display_snapshot(21,1,100,true);
+        let c=initial.display.catalog.as_mut().unwrap();
+        c.extended=true;
+        let mut placements=[None;MAX_HEADS];
+        placements[0]=Some(DisplayPlacement{config:c.current.unwrap(),x:0,y:0});
+        placements[1]=Some(DisplayPlacement{config:DisplayConfig{output:2,mode:1,scale_percent:100},x:1920,y:0});
+        let layout=DisplayLayout{primary:1,extended:true,placements};
+        c.layout=Some(layout);
+        let mut proposed=layout;
+        proposed.placements[1].as_mut().unwrap().config.scale_percent=125;
+        assert!(c.accepts_layout(proposed));
+        assert!(publish(&broker,&mut client,&initial));
+        client.mark_presented();
+        let legacy=DisplayRequest::Apply{topology:9,config:DisplayConfig{output:1,mode:2,scale_percent:125}};
+        assert!(!client.commit_display(legacy,21));
+        let mut reordered=layout;reordered.placements.swap(0,5);
+        assert!(!client.commit_display(DisplayRequest::ApplyLayout{topology:9,layout:reordered},21));
+        let request=DisplayRequest::ApplyLayout{topology:9,layout:proposed};
+        assert!(!client.commit_display(request,20));
+        assert!(client.commit_display(request,21));
+        let req=receive(&broker);assert_eq!(req.command,Command::Display(request));
+        assert_eq!(client.state.display,initial.display);
+        let mut applied=initial.clone();applied.generation=22;
+        proposed.placements.swap(0,5);
+        applied.display.catalog.as_mut().unwrap().layout=Some(proposed);
+        applied.display.trial=Some(DisplayTrial{token:44,seconds:15});
+        applied.display.status=DisplayStatus::Applied;
+        applied.ack=Some(Ack{sequence:req.sequence,status:AckStatus::Confirmed});
+        assert!(publish(&broker,&mut client,&applied));
+        assert_eq!(client.state.display,applied.display);
+        assert!(client.flight.is_none());
+        assert!(!client.state.can_display(request));
+        assert!(!client.commit_display(DisplayRequest::Keep{token:44},21));
+        client.mark_presented();
+        assert!(client.commit_display(DisplayRequest::Keep{token:44},22));
+    }
+    #[test]
+    fn display_read_only_or_inactive_interest_cannot_apply_and_revert_needs_exact_trial() {
+        use veyra_ui::display_ipc::*;
+        let (mut client,broker)=fixture();
+        client.set_interest(Interest::Display);let _=receive(&broker);
+        let read_only=display_snapshot(1,1,100,false);
+        assert!(publish(&broker,&mut client,&read_only));
+        client.mark_presented();
+        let apply=DisplayRequest::Apply{topology:9,config:DisplayConfig{output:1,mode:2,scale_percent:100}};
+        assert!(!client.commit_display(apply,1));
+        let mut trial=display_snapshot(2,2,100,true);
+        trial.display.status=DisplayStatus::Applied;
+        trial.display.trial=Some(DisplayTrial{token:3,seconds:9});
+        assert!(publish(&broker,&mut client,&trial));
+        client.mark_presented();
+        assert!(!client.commit_display(DisplayRequest::Revert{token:4},2));
+        assert!(client.commit_display(DisplayRequest::Revert{token:3},2));
+        let r=receive(&broker);
+        assert_eq!(r.command,Command::Display(DisplayRequest::Revert{token:3}));
+        let mut reverted=display_snapshot(3,1,100,true);
+        reverted.display.status=DisplayStatus::Reverted;
+        reverted.ack=Some(Ack{sequence:r.sequence,status:AckStatus::Confirmed});
+        assert!(publish(&broker,&mut client,&reverted));
+        assert_eq!(client.state.display,reverted.display);
+        client.set_interest(Interest::Sound);let _=receive(&broker);
+        client.mark_presented();
+        assert!(!client.commit_display(apply,3));
+    }
     fn radio_snapshot(generation: u64) -> Snapshot {
         use veyra_ui::network_ipc::*;
         let mut snap = snapshot(generation);
@@ -1449,6 +1679,7 @@ mod tests {
                     scan: true,
                     join: true,
                     disconnect: true,
+                    remember: false,
                 },
             },
             bluetooth: BluetoothSnapshot {

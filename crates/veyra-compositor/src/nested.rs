@@ -163,11 +163,11 @@ fn notification_prefs_watch(dir: &Path) -> io::Result<std::fs::File> {
     Ok(std::fs::File::from(fd))
 }
 
-pub fn run(desktop_enabled: bool, open_files: bool, open_settings: bool, open_installer:bool) -> Result<Option<crate::session_end::Action>, Box<dyn Error>> {
-    run_with_output::<WindowOutput>(desktop_enabled, open_files, open_settings, open_installer)
+pub fn run(desktop_enabled: bool, open_files: bool, open_settings: bool, open_installer:bool,login_screen:bool) -> Result<Option<crate::session_end::Action>, Box<dyn Error>> {
+    run_with_output::<WindowOutput>(desktop_enabled, open_files, open_settings, open_installer, None, login_screen)
 }
 
-pub(crate) fn run_with_output<B: DisplayBackend>(desktop_enabled: bool, open_files: bool, open_settings: bool, open_installer:bool) -> Result<Option<crate::session_end::Action>, Box<dyn Error>> {
+pub(crate) fn run_with_output<B: DisplayBackend>(desktop_enabled: bool, open_files: bool, open_settings: bool, open_installer:bool, native_policy:Option<crate::native_session::Policy>,native_login_screen:bool) -> Result<Option<crate::session_end::Action>, Box<dyn Error>> {
     let capture = visual_capture_size()?;
     // Debug visual fixture only: a wide Xvfb screen can clamp pointer travel.
     let fixture_open = if capture.is_some() {
@@ -220,6 +220,9 @@ pub(crate) fn run_with_output<B: DisplayBackend>(desktop_enabled: bool, open_fil
     let listener = ListeningSocket::bind_absolute(path.clone())?;
     let mut display: Display<State> = Display::new()?;
     let mut state = State::new(&display.handle())?;
+    state.native_policy=native_policy;
+    state.native_login_screen=native_login_screen;
+    state.observe_native_resume();
     let legacy_two = !open_files && !open_settings && !open_installer && std::env::var("VEYRA_DOCK_LEGACY_TWO").as_deref() == Ok("1");
     let mut desktop = desktop_enabled.then(DesktopRender::new);
     if desktop_enabled {
@@ -258,8 +261,33 @@ pub(crate) fn run_with_output<B: DisplayBackend>(desktop_enabled: bool, open_fil
     let host_damage_epoch = Rc::new(std::cell::Cell::new(0u64));
     let mut backend = B::open((width, height), &handle, host_damage_epoch.clone())?;
     state.resize_with_refresh(backend.size(), backend.scale(), backend.refresh_mhz());
+    state.reconcile_output_layout(&backend.desktop_placements())?;
+    let mut secondary_render=crate::secondary_render::SecondaryRender::default();
     let transform = backend.transform();
     let software_cursor = backend.software_cursor();
+    let native_session = backend.is_native_session();
+    // Native-only delay inhibitor: its worker performs no power operation.
+    // The wake descriptor is event-driven and absent in windowed previews.
+    let native_sleep_guard=if native_session {
+        state.native_policy.clone().and_then(|policy|{
+            match crate::native_sleep::Guard::start(policy){
+                Ok(guard)=>{
+                    let registration=guard.watch().map_err(Box::<dyn Error>::from)
+                        .and_then(|fd|handle.insert_source(Generic::new(fd,Interest::READ,Mode::Level),
+                            |_,source,state|{
+                                crate::native_sleep::drain(source);
+                                state.observe_native_resume();
+                                Ok(PostAction::Continue)
+                            }).map_err(Box::<dyn Error>::from));
+                    match registration{
+                        Ok(_)=>{state.install_native_sleep(guard.shared());Some(guard)}
+                        Err(e)=>{eprintln!("native sleep wake unavailable: {e}");None}
+                    }
+                }
+                Err(e)=>{eprintln!("native sleep delay start unavailable: {e}");None}
+            }
+        })
+    }else{None};
     if software_cursor { state.initialize_native_pointer(); }
     let trace_desktop =
         desktop_enabled && std::env::var("VEYRA_DESKTOP_TRACE").as_deref() == Ok("1");
@@ -351,7 +379,7 @@ pub(crate) fn run_with_output<B: DisplayBackend>(desktop_enabled: bool, open_fil
         None
     };
     if desktop_enabled && capture.is_none() {
-        match system_controls::Monitor::start() {
+        match system_controls::Monitor::start(state.native_policy.clone()) {
             Ok(Some(controls)) => {
                 let watch = controls
                     .fd()
@@ -686,6 +714,9 @@ pub(crate) fn run_with_output<B: DisplayBackend>(desktop_enabled: bool, open_fil
     let mut last_secure_scale = None;
     let mut last_secure_feedback = None;
     let mut last_secure_auth = None;
+    let mut last_secure_menu=None;
+    let mut last_secure_help=None;
+    let mut last_secure_notice=None;
     let mut last_secure_input_source = None;
     let mut last_secure_pointer = None;
     // Independent finite render entrances. Auth/hover changes only invalidate
@@ -703,8 +734,12 @@ pub(crate) fn run_with_output<B: DisplayBackend>(desktop_enabled: bool, open_fil
     let mut files_menu_source: Option<(u32, smithay::reexports::calloop::RegistrationToken)> = None;
     let mut settings_control_source: Option<(u32, smithay::reexports::calloop::RegistrationToken)> =
         None;
+    let mut native_activation=crate::native_activation::Activation::default();
+    let mut display_runtime=crate::display_runtime::Runtime::new(backend.is_native_session());
     while state.running {
         let now = Instant::now();
+        native_activation.ensure(state.native_policy.as_ref(),
+            state.session_screen()==veyra_shell::SessionScreen::Desktop,&path);
         let render_timeout = state
             .dirty
             .then(|| next_frame.saturating_duration_since(now));
@@ -793,7 +828,10 @@ pub(crate) fn run_with_output<B: DisplayBackend>(desktop_enabled: bool, open_fil
         .into_iter()
         .flatten()
         .min() };
-        ev.dispatch(timeout, &mut state)?;
+        // A bounded wake allows native output topology reconciliation even
+        // when the secure or desktop scene has no pending drawing.
+        let timeout=[timeout,display_runtime.timeout(now),(backend.is_native_session()||state.output_layout().is_some()).then_some(Duration::from_secs(1))].into_iter().flatten().min();
+        ev.dispatch(if backend.active(){timeout}else{Some(Duration::from_millis(200))}, &mut state)?;
         if !state.running {
             break;
         }
@@ -802,9 +840,27 @@ pub(crate) fn run_with_output<B: DisplayBackend>(desktop_enabled: bool, open_fil
             state.record_session_peer(client);
         }
         display.dispatch_clients(&mut state)?;
+        state.observe_native_resume();
         state.housekeep();
+        if !state.running {break;}
+        // Do not bind/submit a paused DRM device or spin on a dirty frame.
+        if !backend.active(){continue;}
+        match backend.poll_output_topology(!display_runtime.trial_active()){
+            Ok(true)=>{state.dirty=true;host_damage_epoch.set(host_damage_epoch.get().wrapping_add(1));}
+            Ok(false)=>{}
+            Err(error)=>{backend.hide_on_secure_failure();return Err(error);}
+        }
+        display_runtime.tick(&mut backend,&mut state,Instant::now());
+        if let Err(error)=state.reconcile_output_layout(&backend.desktop_placements()){
+            backend.hide_on_secure_failure();return Err(error);
+        }
+        if state.session_screen()!=veyra_shell::SessionScreen::Desktop||state.workspace_modal()||state.power_dialog_view().is_some(){
+            state.clamp_modal_pointer_to_primary();
+        }
+        if state.dirty {state.sync_output_membership();}
+
         let next_cursor = if state.session_screen() != veyra_shell::SessionScreen::Desktop || state.power_dialog_view().is_some() {
-            ::winit::window::CursorIcon::Default
+            state.session_cursor()
         } else { state.edge_resize_cursor() };
         if next_cursor != cursor {
             backend.set_cursor(next_cursor);
@@ -865,6 +921,7 @@ pub(crate) fn run_with_output<B: DisplayBackend>(desktop_enabled: bool, open_fil
         let modal_changed = session_changed || power_modal != last_power_modal;
         let clock_changed = (!secure || session_screen == SessionScreen::Locked || session_changed)
             && clock.as_mut().is_some_and(|clock| clock.refresh(now));
+        if state.native_sleep_black_pending() {secure_black_pending=true;secure_ui_pending=false;}
         if session_changed {
             secure_black_pending = secure;
             secure_ui_pending = false;
@@ -906,6 +963,9 @@ pub(crate) fn run_with_output<B: DisplayBackend>(desktop_enabled: bool, open_fil
             let host_epoch = host_damage_epoch.get();
             let feedback = state.session_primary_feedback();
             let auth = state.session_auth_view();
+            let power=state.secure_menu_view();
+            let help=state.session_password_help_open();
+            let notice=state.native_power_notice();
             let input_source = state.secure_input_source_indicator();
             let secure_pointer = (software_cursor && session_screen != SessionScreen::Sleeping).then(|| state.pointer_screen_position());
             let ui_due = secure_ui_pending && now >= next_frame;
@@ -914,11 +974,13 @@ pub(crate) fn run_with_output<B: DisplayBackend>(desktop_enabled: bool, open_fil
                 || last_secure_scale != Some(state.scale.to_bits())
                 || last_secure_host_epoch != Some(host_epoch) || clock_changed
                 || last_secure_feedback != Some(feedback) || last_secure_auth != Some(auth)
+                || last_secure_menu!=power || last_secure_help!=Some(help) || last_secure_notice!=Some(notice)
                 || last_secure_input_source != Some(input_source) || last_secure_pointer != secure_pointer;
             // Respect the finite one-frame barrier even if a host redraw or
             // unrelated client's commit wakes the event loop early.
             if must_paint && (secure_black_pending || !secure_ui_pending || ui_due)
                 && size.w > 0 && size.h > 0 {
+                backend.set_extended(false);
                 let paint_result = (|| -> Result<(), Box<dyn Error>> {
                     let damage = Rectangle::from_size(size);
                     // Present black immediately on entering a secure state,
@@ -935,6 +997,13 @@ pub(crate) fn run_with_output<B: DisplayBackend>(desktop_enabled: bool, open_fil
                         // Full non-damage swap. A client-derived retained
                         // backing buffer must never be used for this scene.
                         backend.submit(None)?;
+                        state.native_secure_presented();
+                        // NativeOutput::submit returns only after the matching
+                        // CRTC page flip; close the delay only for this exact
+                        // prepare generation, never a prior secure frame.
+                        if let Some(token)=state.take_native_sleep_black(){
+                            if let Some(guard)=native_sleep_guard.as_ref(){guard.acknowledge(token);}
+                        }
                         secure_black_pending = false;
                         secure_ui_pending = matches!(session_screen, SessionScreen::Locked | SessionScreen::Login);
                         if trace_session {
@@ -950,11 +1019,20 @@ pub(crate) fn run_with_output<B: DisplayBackend>(desktop_enabled: bool, open_fil
                         let (date,time)=clock.as_ref().map_or(("",""), |c|(c.lock_date.as_str(),c.time.as_str()));
                         let dark=veyra_ui::theme::is_dark(veyra_ui::theme::load().ok().flatten().unwrap_or(veyra_ui::theme::ThemeChoice::Auto));
                         let view=veyra_shell::LockScreenView {
-                            screen:session_screen, date:date.to_owned(), time:time.to_owned(),
+                            screen:session_screen,
+                            language:if state.native_policy.is_some(){veyra_shell::LoginLanguage::from_locale(&std::env::var("LANG").unwrap_or_default())}else{Default::default()},
+                            date:if state.native_policy.is_some(){crate::clock_status::localized_lock_date(veyra_shell::LoginLanguage::from_locale(&std::env::var("LANG").unwrap_or_default())).unwrap_or_else(||date.to_owned())}else{date.to_owned()}, time:time.to_owned(),
                             primary_hovered:feedback.0, primary_pressed:feedback.1, primary_focused:feedback.2,
                             auth,
+                            power_notice:notice,
+                            login_power:power.is_some(),
+                            preview_notice:None,
+                            account_name:state.native_policy.as_ref().map(|p|p.user.clone()),
                             input_source,
+                            caps_lock:state.session_caps_lock(),
+                            password_help_open:help,
                             battery_percent:monitor.as_ref().and_then(|m|m.snapshot()).map(|b|b.percent),
+                            battery_charging:monitor.as_ref().and_then(|m|m.snapshot()).is_some_and(|b|b.state==crate::power_status::ChargeState::Charging),
                             network_connected:wifi.as_ref().and_then(|m|match m.snapshot().status {
                                 wifi_status::Status::Connected=>Some(true),
                                 wifi_status::Status::Disconnected|wifi_status::Status::Disabled=>Some(false),
@@ -964,7 +1042,7 @@ pub(crate) fn run_with_output<B: DisplayBackend>(desktop_enabled: bool, open_fil
                         let opacity = secure_entrance.opacity(now);
                         let ui = {
                             let (renderer,mut framebuffer)=backend.bind()?;
-                            session_render.prepare_secure(renderer,layout,size,state.scale,dark,view);
+                            session_render.prepare_secure(renderer,layout,size,state.scale,dark,view,power);
                             if secure_pointer.is_some() { cursor_atlas.prepare(renderer,state.scale,cursor)?; }
                             let mut frame=renderer.render(&mut framebuffer,size,transform)?;
                             let ui=session_render.draw_secure(&mut frame,size,state.scale,opacity)?;
@@ -983,6 +1061,9 @@ pub(crate) fn run_with_output<B: DisplayBackend>(desktop_enabled: bool, open_fil
                             secure_entrance.cancel();
                         }
                         if trace_session { eprintln!("session secure frame screen={session_screen:?} size={}x{} ui={} clients=0 opacity={}",size.w,size.h,u8::from(ui),if ui {opacity} else {0}); }
+                        if trace_session&&ui&&last_secure_menu!=power{
+                            if let Some(p)=power{eprintln!("secure power view {:?} available={:?} screen={session_screen:?}",p.menu,p.available);}
+                        }
                     }
                     Ok(())
                 })();
@@ -996,7 +1077,7 @@ pub(crate) fn run_with_output<B: DisplayBackend>(desktop_enabled: bool, open_fil
                 last_secure_scale=Some(state.scale.to_bits());
                 last_secure_host_epoch=Some(host_epoch);
                 last_secure_feedback=Some(feedback);
-                last_secure_auth=Some(auth);
+                last_secure_auth=Some(auth);last_secure_menu=power;last_secure_help=Some(help);last_secure_notice=Some(notice);
                 last_secure_input_source=Some(input_source);
                 last_secure_pointer=secure_pointer;
                 // Measure the secure barrier after the actual submit, not
@@ -1150,11 +1231,17 @@ pub(crate) fn run_with_output<B: DisplayBackend>(desktop_enabled: bool, open_fil
             let overview_active = state.overview_frame(now).is_some();
             let slide_active = state.space_slide_due();
             let fullscreen_owner = state
-                .fullscreen_owner()
+                .fullscreen_owner_on_output((0,0).into())
                 .filter(|_| !overview_active && !slide_active)
                 .cloned();
             let immersive = fullscreen_owner.is_some() && !state.workspace_modal();
-            {
+            // Only ordinary desktop frames have independent secondary
+            // scenes. Protected/power modal frames mirror the safe primary
+            // scene, never a stale independent client texture.
+            let extended=backend.desktop_extended()&&state.output_layout().is_some_and(|l|l.outputs().len()>1)&&!power_modal;
+            backend.set_extended(extended);
+            let secondary_heads=if extended{state.output_layout().unwrap().outputs().iter().skip(1).copied().collect::<Vec<_>>()}else{Vec::new()};
+            let draw_result=(|| -> Result<(),Box<dyn Error>> {
                 let (renderer, mut framebuffer) = backend.bind()?;
                 if let Some(view) = power_view.clone() {
                     let dialog_dark = veyra_ui::theme::is_dark(veyra_ui::theme::load().ok().flatten().unwrap_or(veyra_ui::theme::ThemeChoice::Auto));
@@ -1486,6 +1573,7 @@ pub(crate) fn run_with_output<B: DisplayBackend>(desktop_enabled: bool, open_fil
                             } else {
                                 let mut data = state.control_data();
                                 data.slider_hover = control_hover_pose;
+                                data.native_session = native_session;
                                 data
                             },
                             if capture.is_some() {
@@ -1950,14 +2038,39 @@ pub(crate) fn run_with_output<B: DisplayBackend>(desktop_enabled: bool, open_fil
                     plan = DamagePlan::full(damage, "scissor");
                     paint(&mut frame)?;
                 }
-                if software_cursor {
+                if software_cursor && state.pointer_on_primary(){
                     cursor_atlas.draw(&mut frame, state.pointer_screen_position(), state.scale, size, cursor)?;
                 }
                 let sync = frame.finish()?;
                 if software_cursor { sync.wait()?; }
+                Ok(())
+            })();
+            if let Err(error)=draw_result {
+                if display_runtime.failed_submit(&mut backend,&mut state,Instant::now()){
+                    state.dirty=true;continue;
+                }
+                return Err(error);
+            }
+            // Each renderer target is distinct; there is no canvas stretching
+            // or duplicate primary framebuffer in an extended desktop frame.
+            for head in &secondary_heads{
+                let result=(||->Result<(),Box<dyn Error>>{
+                    let (renderer,mut target)=backend.bind_secondary(head.spec.id)?;
+                    secondary_render.draw(renderer,&mut target,&state,head.logical.loc,head.spec.physical,
+                        f64::from(head.spec.scale_percent)/100.,transform,cursor)
+                })();
+                if let Err(error)=result{
+                    backend.hide_on_secure_failure();return Err(error);
+                }
             }
             let submit_start = Instant::now();
-            backend.submit(Some(&[plan.paint]))?;
+            if let Err(error)=backend.submit(Some(&[plan.paint])){
+                if display_runtime.failed_submit(&mut backend,&mut state,Instant::now()){
+                    state.dirty=true;
+                    continue;
+                }
+                return Err(error);
+            }
             if partial_redraw {
                 // A failed optical pipeline can change the next material; the
                 // matte fallback must not inherit our certified history.
@@ -2049,11 +2162,13 @@ pub(crate) fn run_with_output<B: DisplayBackend>(desktop_enabled: bool, open_fil
             let ts = epoch.elapsed().as_millis() as u32;
             for tile in &state.tiles {
                 if let Some(top) = tile.window.toplevel().filter(|_| {
-                    state.tile_frame_visible(tile)
-                        && (!immersive
-                            || fullscreen_owner
-                                .as_ref()
-                                .is_none_or(|w| state.fullscreen_member(&tile.window, w)))
+                    if extended{
+                        state.tile_present_on_any_output(tile)
+                    }else{
+                        state.tile_frame_visible(tile)
+                            && (!immersive
+                                || fullscreen_owner.as_ref().is_none_or(|w|state.fullscreen_member(&tile.window,w)))
+                    }
                 }) {
                     send_presented_tree_callbacks(top.wl_surface(), ts);
                     // xdg_popup is an independent surface tree, not a wl_subsurface

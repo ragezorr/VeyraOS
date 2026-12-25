@@ -27,6 +27,7 @@ impl Secret {
     pub fn count(&self) -> usize {
         self.text().chars().count()
     }
+    pub fn matches(&self, other:&Self)->bool{let mut difference=self.len^other.len;for i in 0..self.bytes.len(){difference|=usize::from(self.bytes[i]^other.bytes[i]);}difference==0}
     pub fn clear(&mut self) {
         wipe(&mut self.bytes);
         self.len = 0;

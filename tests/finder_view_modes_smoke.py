@@ -50,8 +50,8 @@ def exercise(stage, theme, out):
                 if out:
                     time.sleep(.25);snapshot_if_requested(out,name,read_screen(draw_mouse=False))
             # Toolbar More menu and keyboard both reach the new native views.
-            event(lambda:ptr.click(520,61),"more=true")
-            event(lambda:ptr.click(450,176),"view=column")
+            event(lambda:ptr.click(663,61),"more=true")
+            event(lambda:ptr.click(590,176),"view=column")
             # Root active column; a plain folder click expands its next column.
             event(lambda:ptr.click(300,127),"nav depth=1 entries=2 unavailable=false")
             snap("column-alpha")
@@ -90,9 +90,9 @@ def exercise(stage, theme, out):
             x,y,w,h=map(int,match)
             assert w>=900
             wait_log(proc,log,"window motion settled kind=resize")
-            event(lambda:ptr.click(x+w-425,y+27),"view=gallery")
+            event(lambda:ptr.click(x+w-246,y+27),"view=gallery")
             snap("gallery-wide-direct")
-            event(lambda:ptr.click(x+w-461,y+27),"view=column")
+            event(lambda:ptr.click(x+w-284,y+27),"view=column")
             snap("column-wide-direct")
             assert modified_tree(fixture)==baseline
             proc.terminate();assert proc.wait(timeout=5)==0

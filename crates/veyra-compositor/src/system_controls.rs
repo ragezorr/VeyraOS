@@ -412,6 +412,7 @@ impl Mode {
                 if fixture.network {
                     fixture.radio =
                         network_fixture::initial(fixture.data.wifi, fixture.data.bluetooth);
+                    fixture.radio.wifi.capabilities.remember=std::env::var("VEYRA_SYSTEM_CONTROLS_FIXTURE_REMEMBER").as_deref()==Ok("1") && fixture.radio.wifi.enabled==Some(true);
                     if std::env::var("VEYRA_SYSTEM_CONTROLS_FIXTURE_LONG_SSID").as_deref()
                         == Ok("1")
                     {
@@ -663,7 +664,7 @@ impl Mode {
                 .is_some_and(|action| audio_brightness::apply(action, presented)),
         }
     }
-    fn read_wifi(&self) -> wifi_control::Reading {
+    fn read_wifi(&self,policy:Option<&crate::native_session::Policy>) -> wifi_control::Reading {
         if let Self::Fixture(f) = self {
             let mut reading = wifi_control::Reading::default();
             reading.state = if f.network {
@@ -676,7 +677,7 @@ impl Mode {
             };
             reading
         } else {
-            wifi_control::read()
+            wifi_control::read(policy)
         }
     }
     fn read_bluetooth(&self) -> bluetooth_devices::Reading {
@@ -704,6 +705,7 @@ impl Mode {
         alive: &dyn Fn() -> bool,
         prompt: &mut dyn FnMut(PairPrompt) -> Option<PairResponse>,
         token: u64,
+        policy:Option<&crate::native_session::Policy>,
     ) -> bool {
         if !self.network_writable() || !alive() {
             return false;
@@ -736,6 +738,7 @@ impl Mode {
                 request.secret.as_ref(),
                 wifi,
                 alive,
+                policy,
             ),
             RadioAction::Bluetooth(action) => bluetooth_devices::apply(
                 action,
@@ -819,14 +822,16 @@ impl Mode {
 }
 
 impl Monitor {
-    pub fn start() -> io::Result<Option<Self>> {
+    pub fn start(policy:Option<crate::native_session::Policy>) -> io::Result<Option<Self>> {
         let Some(mode) = Mode::from_env() else {
             return Ok(None);
         };
-        Self::start_mode(mode).map(Some)
+        Self::start_native_mode(mode,policy).map(Some)
     }
 
-    fn start_mode(mut mode: Mode) -> io::Result<Self> {
+    #[cfg(test)]
+    fn start_mode(mode: Mode) -> io::Result<Self> {Self::start_native_mode(mode,None)}
+    fn start_native_mode(mut mode: Mode,policy:Option<crate::native_session::Policy>) -> io::Result<Self> {
         let (reader, mut writer) = UnixStream::pair()?;
         reader.set_nonblocking(true)?;
         writer.set_nonblocking(true)?;
@@ -899,7 +904,7 @@ impl Monitor {
                             let _=writer.write(&[1]);
                             answer
                         };
-                        let result=accepted&&radio.valid_for(&before.radio)&&alive()&&mode.set_radio(radio,&wifi_reading,&bluetooth_reading,&alive,&mut prompt,seq);
+                        let result=accepted&&radio.valid_for(&before.radio)&&alive()&&mode.set_radio(radio,&wifi_reading,&bluetooth_reading,&alive,&mut prompt,seq,policy.as_ref());
                         let _=owner.compare_exchange(seq,0,Ordering::AcqRel,Ordering::Acquire);
                         snapshot.radio.pending=None;
                         snapshot.radio.prompt=None;
@@ -922,7 +927,7 @@ impl Monitor {
                 if domains&BRIGHTNESS!=0{let fresh=mode.read_brightness_authority();authority_changed|=brightness_reading!=fresh;brightness_reading=fresh;snapshot.audio.brightness=brightness_reading.percent;}
                 if domains&RADIOS!=0&&!mode.detailed_radio(){let (wifi,bluetooth)=mode.read_radios();snapshot.data.wifi=wifi;snapshot.data.bluetooth=bluetooth;}
                 if domains&WIFI!=0 || (domains&RADIOS!=0&&mode.detailed_radio()){
-                    let fresh=mode.read_wifi();authority_changed|=wifi_reading!=fresh;snapshot.radio.wifi=fresh.state.clone();wifi_reading=fresh;
+                    let fresh=mode.read_wifi(policy.as_ref());authority_changed|=wifi_reading!=fresh;snapshot.radio.wifi=fresh.state.clone();wifi_reading=fresh;
                 }
                 if domains&BLUETOOTH!=0 || (domains&RADIOS!=0&&mode.detailed_radio()){
                     let fresh=mode.read_bluetooth();authority_changed|=bluetooth_reading!=fresh;snapshot.radio.bluetooth=fresh.state.clone();bluetooth_reading=fresh;

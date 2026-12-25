@@ -1,5 +1,8 @@
 //! Open an ordinary local file using the desktop's configured GIO default.
-//! This is not an executable launcher or a sandbox for the external application.
+//! This is not an arbitrary executable launcher or a sandbox for the external application.
+#[path = "open_with.rs"]
+mod open_with;
+pub use open_with::{AppId, Choices};
 use std::{
     ffi::{CString, OsStr, OsString},
     fs::{self, File, Metadata},
@@ -25,6 +28,7 @@ use std::{
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OpenStatus {
     Opened,
+    OpenedPreferenceFailed,
     NoHandler,
     Refused,
     Failed,
@@ -35,8 +39,17 @@ const GIO: &str = "/usr/bin/gio";
 const DEADLINE: Duration = Duration::from_secs(3);
 const OUTPUT_LIMIT: usize = 16 * 1024;
 const HEADER_LIMIT: usize = 4096;
-type Job = (u64, PathBuf, Vec<OsString>);
-type ResultMessage = (u64, OpenStatus);
+enum Job {
+    Open(u64,PathBuf,Vec<OsString>,Option<ScopedIdentity>),
+    Choices(u64,PathBuf,Vec<OsString>,ScopedIdentity),
+    Choice(u64,Choices,AppId,bool),
+}
+#[derive(Clone)]
+pub enum Reply {
+    Opened(u64,OpenStatus),
+    Choices(u64,Result<Choices,OpenStatus>),
+}
+type ResultMessage = Reply;
 
 pub struct Worker {
     jobs: SyncSender<Job>,
@@ -55,8 +68,13 @@ impl Worker {
         thread::Builder::new()
             .name("veyra-files-open".into())
             .spawn(move || {
-                for (token, root, parts) in incoming {
-                    if outgoing.send((token, open_regular(&root, &parts))).is_err() {
+                for job in incoming {
+                    let reply=match job {
+                        Job::Open(token,root,parts,observed)=>Reply::Opened(token,open_regular(&root,&parts,observed)),
+                        Job::Choices(token,root,parts,observed)=>Reply::Choices(token,open_with::choices(root,parts,observed)),
+                        Job::Choice(token,choices,app,save)=>Reply::Opened(token,open_with::choose(choices,app,save)),
+                    };
+                    if outgoing.send(reply).is_err() {
                         break;
                     }
                     if bell.write_all(&[1]).is_err() {
@@ -78,11 +96,22 @@ impl Worker {
         root: PathBuf,
         parts: Vec<OsString>,
     ) -> Result<(), OpenStatus> {
-        if self.busy {
-            return Err(OpenStatus::Busy);
-        }
+        self.submit(Job::Open(token,root,parts,None))
+    }
+
+    pub fn request_observed(&mut self,token:u64,root:PathBuf,parts:Vec<OsString>,observed:ScopedIdentity)->Result<(),OpenStatus>{
+        self.submit(Job::Open(token,root,parts,Some(observed)))
+    }
+    pub fn request_choices(&mut self,token:u64,root:PathBuf,parts:Vec<OsString>,observed:ScopedIdentity)->Result<(),OpenStatus>{
+        self.submit(Job::Choices(token,root,parts,observed))
+    }
+    pub fn request_choice(&mut self,token:u64,choices:Choices,app:AppId,make_default:bool)->Result<(),OpenStatus>{
+        self.submit(Job::Choice(token,choices,app,make_default))
+    }
+    fn submit(&mut self,job:Job)->Result<(),OpenStatus>{
+        if self.busy {return Err(OpenStatus::Busy);}
         self.jobs
-            .try_send((token, root, parts))
+            .try_send(job)
             .map_err(|error| match error {
                 mpsc::TrySendError::Full(_) => OpenStatus::Busy,
                 mpsc::TrySendError::Disconnected(_) => OpenStatus::Failed,
@@ -95,12 +124,16 @@ impl Worker {
         self.door.as_raw_fd()
     }
 
-    pub fn take(&mut self) -> Option<ResultMessage> {
+    pub fn take_reply(&mut self) -> Option<Reply> {
         let mut b = [0; 4];
         while self.door.read(&mut b).is_ok_and(|n| n != 0) {}
         let result = self.results.try_recv().ok()?;
         self.busy = false;
         Some(result)
+    }
+    // Compatibility for callers using only the original Open request.
+    pub fn take(&mut self)->Option<(u64,OpenStatus)>{
+        match self.take_reply()?{Reply::Opened(token,status)=>Some((token,status)),Reply::Choices(..)=>None}
     }
 }
 
@@ -347,9 +380,11 @@ fn gio_query() -> Command {
     c
 }
 
-fn launch(root: &Path, parts: &[OsString]) -> Result<(), OpenStatus> {
+fn launch(root: &Path, parts: &[OsString], observed:Option<ScopedIdentity>) -> Result<(), OpenStatus> {
     let deadline = Instant::now() + DEADLINE;
     let (pin, path) = pin_regular(root, parts)?;
+    let identity=ScopedIdentity::observed(&pin.metadata().map_err(|_|OpenStatus::Failed)?);
+    if observed.is_some_and(|v|v!=identity){return Err(OpenStatus::Refused);}
     safe_header(&pin)?;
     let info = run_command(
         gio_query()
@@ -361,6 +396,9 @@ fn launch(root: &Path, parts: &[OsString]) -> Result<(), OpenStatus> {
     if prohibited_type(mime) {
         return Err(OpenStatus::Refused);
     }
+    if let Some(app)=open_with::preferred(mime)?{
+        return open_with::launch_preferred(root,parts,identity,mime,app);
+    }
     let associations = run_command(gio_query().args(["mime", mime]), deadline)?;
     check_default(&associations)?;
     // Revalidate immediately before invoking GIO, which must ultimately
@@ -370,7 +408,7 @@ fn launch(root: &Path, parts: &[OsString]) -> Result<(), OpenStatus> {
     let (current, absolute) = pin_regular(root, parts)?;
     let first = pin.metadata().map_err(|_| OpenStatus::Failed)?;
     let last = current.metadata().map_err(|_| OpenStatus::Failed)?;
-    if (first.dev(), first.ino()) != (last.dev(), last.ino())
+    if ScopedIdentity::observed(&first) != ScopedIdentity::observed(&last)
         || absolute != path
         || path.canonicalize().map_err(|_| OpenStatus::Refused)? != path
     {
@@ -381,8 +419,8 @@ fn launch(root: &Path, parts: &[OsString]) -> Result<(), OpenStatus> {
     Ok(())
 }
 
-fn open_regular(root: &Path, parts: &[OsString]) -> OpenStatus {
-    launch(root, parts).map_or_else(|status| status, |()| OpenStatus::Opened)
+fn open_regular(root: &Path, parts: &[OsString], observed:Option<ScopedIdentity>) -> OpenStatus {
+    launch(root, parts, observed).map_or_else(|status| status, |()| OpenStatus::Opened)
 }
 
 /// A user-selected local working directory. A retained directory descriptor
@@ -524,7 +562,7 @@ fn local_workspace_fs(file: &File) -> bool {
 
 /// Exact metadata from the search match, including versions so a rewritten
 /// file is not acted on as if it were still the chosen result.
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ScopedIdentity {
     device: u64,
     inode: u64,
@@ -535,6 +573,9 @@ pub struct ScopedIdentity {
 }
 
 impl ScopedIdentity {
+    pub const fn from_snapshot(device:u64,inode:u64,mode:u32,size:u64,mtime:(i64,i64),ctime:(i64,i64))->Self{
+        Self{device,inode,mode,size,mtime,ctime}
+    }
     pub fn observed(meta: &Metadata) -> Self {
         Self {
             device: meta.dev(),

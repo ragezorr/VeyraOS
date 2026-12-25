@@ -1993,8 +1993,10 @@ dependencies = [
  "smithay-client-toolkit",
  "tempfile",
  "tiny-skia",
+ "veyra-shell",
  "veyra-ui",
  "wayland-client",
+ "xkbcommon 0.7.0",
 ]
 
 [[package]]

@@ -124,6 +124,7 @@ pub struct Choices {
     pub hostname: String,
     pub confirmed: bool,
     pub password_requested: bool,
+    pub login_keyboard:Option<Keyboard>,
 }
 impl Default for Choices {
     fn default() -> Self {
@@ -136,11 +137,13 @@ impl Default for Choices {
             hostname: "veyra-pc".into(),
             confirmed: false,
             password_requested: false,
+            login_keyboard:None,
         }
     }
 }
 pub const MAX_KEYBOARDS: usize = 4;
 impl Choices {
+    pub fn login_keyboard(&self)->Keyboard{self.login_keyboard.filter(|k|self.keyboards.contains(k)).unwrap_or_else(||self.keyboards.first().copied().unwrap_or(Keyboard::Us))}
     pub fn valid_keyboards(&self) -> bool {
         (1..=MAX_KEYBOARDS).contains(&self.keyboards.len())
             && self
@@ -218,7 +221,7 @@ pub fn valid_username(s: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(*c, b'-' | b'_'))
         && !matches!(
             s,
-            "root" | "daemon" | "bin" | "sys" | "nobody" | "wheel" | "admin"
+            "root" | "daemon" | "bin" | "sys" | "nobody" | "wheel" | "admin" | "seatd" | "systemd" | "dbus"
         )
 }
 pub fn valid_hostname(s: &str) -> bool {

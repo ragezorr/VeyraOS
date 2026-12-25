@@ -133,7 +133,7 @@ def exercise(stage, theme, output):
                 return box
 
             def blank():
-                return menu(BLANK, "blank-list", 160)
+                return menu(BLANK, "blank-list", 191)
 
             def point(box, y):
                 return box[0]+48, box[1]+y
@@ -202,7 +202,7 @@ def exercise(stage, theme, output):
             # shortcuts still belong to Search until Escape; RMB addresses
             # the selected raw IDs without re-resolving unfiltered indexes.
             quiet(lambda: chord(pointer, "c"), CLIP + "batch-copied")
-            copy_box = menu(row(0), "file", 151)
+            copy_box = menu(row(0), "file", 228)
             idle = grab("batch-context-idle")
             event(lambda: pointer.move(*point(copy_box, TRASH_Y)), TRACE + "hover=5")
             event(lambda: pointer.move(*point(copy_box, COPY_Y)), TRACE + "hover=4")
@@ -221,7 +221,7 @@ def exercise(stage, theme, output):
             modified(row(4), "Control_L", 2)
             quiet(lambda: chord(pointer, "c"), CLIP + "batch-copied", MUT + "pending")
             quiet(lambda: chord(pointer, "x"), CLIP + "cleared", MUT + "pending")
-            mixed = menu(row(4), "file", 151)
+            mixed = menu(row(4), "file", 228)
             inactive = grab("batch-mixed-copy-muted")
             muted(mixed, COPY_Y, inactive, TRACE + "hover=4")
             quiet(lambda: pointer.click(*point(mixed, COPY_Y)), TRACE + "action=copy", MUT + "pending")
@@ -385,7 +385,7 @@ def exercise(stage, theme, output):
             keys(pointer, "report overflow")
             event(lambda: pointer.click(*row(0)), COUNT + "1")
             modified(row(len(overflow)-1), "Shift_L", len(overflow))
-            copy_box = menu(row(0), "file", 151)
+            copy_box = menu(row(0), "file", 228)
             event(lambda: pointer.click(*point(copy_box, COPY_Y)), CLIP + "batch-copied count=8")
             pointer.key("Escape")
             nav(DOWNLOADS, 1)

@@ -33,6 +33,8 @@ jobs:
             cargo +"$2" test --workspace --locked --features veyra-compositor/native-drm -- --test-threads=1
             python -m unittest discover -s tests -p test_colloid_core.py
             python -m unittest discover -s tests -p test_offline_worker.py
+            python -m unittest discover -s tests -p test_live_boot_config.py
+            python -m unittest discover -s tests -p test_greeter.py
             cargo +"$2" build --workspace --release --locked --features veyra-compositor/native-drm
           ' _ "$GITHUB_WORKSPACE" "$RUST_VERSION"
       - name: Free only CI debug build outputs
@@ -65,7 +67,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install isolated VM tooling
-        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf ffmpeg fdisk
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf ffmpeg fdisk tesseract-ocr
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: veyraos-live-development-iso
@@ -78,13 +80,19 @@ jobs:
           test -n "$iso"
           python tests/native_drm_vm_smoke.py --iso "$iso" --ovmf-code /usr/share/OVMF/OVMF_CODE_4M.fd --ovmf-vars /usr/share/OVMF/OVMF_VARS_4M.fd --out target/ci-live-acceptance --memory 3000 --require-glass --cursor-qa
           ffmpeg -hide_banner -loglevel error -i target/ci-live-acceptance/03-pointer.ppm target/ci-live-acceptance/live-uefi.png
-      - name: Install from actual hybrid ISO via USB into a blank virtual disk
+      - name: High-memory USB integrity and readiness, and isolated diagnostics
+        shell: bash
+        run: |
+          iso=$(find target/ci-live-artifact -maxdepth 1 -type f -name '*.iso' -print -quit)
+          python tests/native_drm_vm_smoke.py --iso "$iso" --usb-live --boot-mode check --ovmf-code /usr/share/OVMF/OVMF_CODE_4M.fd --ovmf-vars /usr/share/OVMF/OVMF_VARS_4M.fd --out target/ci-live-highram --memory 8192 --cursor-qa --require-glass
+          python tests/native_drm_vm_smoke.py --iso "$iso" --usb-live --boot-mode diagnostics --ovmf-code /usr/share/OVMF/OVMF_CODE_4M.fd --ovmf-vars /usr/share/OVMF/OVMF_VARS_4M.fd --out target/ci-live-diagnostics --memory 2200
+      - name: Install from actual hybrid ISO via USB onto a selected existing GPT virtual disk
         shell: bash
         run: |
           iso=$(find target/ci-live-artifact -maxdepth 1 -type f -name '*.iso' -print -quit)
           python tests/native_drm_vm_smoke.py --iso "$iso" --ovmf-code /usr/share/OVMF/OVMF_CODE_4M.fd --ovmf-vars /usr/share/OVMF/OVMF_VARS_4M.fd --out target/ci-real-install --memory 4096 --require-glass --cursor-qa --install-qa
           qemu-img check target/ci-real-install/new-target.qcow2
-          python tests/installed_disk_vm_smoke.py --image target/ci-real-install/new-target.qcow2 --ovmf-code /usr/share/OVMF/OVMF_CODE_4M.fd --ovmf-vars /usr/share/OVMF/OVMF_VARS_4M.fd --out target/ci-real-install-boot --memory 3000 --terminal-qa
+          python tests/installed_disk_vm_smoke.py --image target/ci-real-install/new-target.qcow2 --ovmf-code /usr/share/OVMF/OVMF_CODE_4M.fd --ovmf-vars /usr/share/OVMF/OVMF_VARS_4M.fd --out target/ci-real-install-boot --memory 3000 --terminal-qa --native-services-qa --first-login
           ffmpeg -hide_banner -loglevel error -i target/ci-real-install/08-installed.ppm target/ci-real-install/installed.png
           ffmpeg -hide_banner -loglevel error -i target/ci-real-install-boot/02-installed-reboot.ppm target/ci-real-install-boot/reboot.png
           ffmpeg -hide_banner -loglevel error -i target/ci-real-install-boot/04-terminal-command.ppm target/ci-real-install-boot/terminal.png
@@ -93,6 +101,10 @@ jobs:
         with:
           name: veyra-live-uefi-proof
           path: |
+            target/ci-live-highram/acceptance.json
+            target/ci-live-highram/serial.log
+            target/ci-live-diagnostics/acceptance.json
+            target/ci-live-diagnostics/01-diagnostics.ppm
             target/ci-live-acceptance/acceptance.json
             target/ci-live-acceptance/cursor-acceptance.json
             target/ci-live-acceptance/serial.log
@@ -103,10 +115,45 @@ jobs:
             target/ci-real-install/qemu.log
             target/ci-real-install/installed.png
             target/ci-real-install-boot/acceptance.json
+            target/ci-real-install-boot/native-power-acceptance.json
             target/ci-real-install-boot/serial.log
             target/ci-real-install-boot/qemu.log
             target/ci-real-install-boot/reboot.png
             target/ci-real-install-boot/terminal.png
             target/ci-real-install-boot/terminal-acceptance.json
+          if-no-files-found: warn
+          retention-days: 3
+
+  boot-password-account:
+    needs: live-iso
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Install disposable VM tooling
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf fdisk tesseract-ocr
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5d8093
+        with:
+          name: veyraos-live-development-iso
+          path: target/ci-password-artifact
+      - name: Install password account and verify wrong password, login, reboot and logout
+        run: |
+          (cd target/ci-password-artifact; sha256sum --check SHA256SUMS)
+          iso=$(find target/ci-password-artifact -maxdepth 1 -type f -name '*.iso' -print -quit)
+          python tests/native_drm_vm_smoke.py --iso "$iso" --ovmf-code /usr/share/OVMF/OVMF_CODE_4M.fd --ovmf-vars /usr/share/OVMF/OVMF_VARS_4M.fd --out target/ci-password-install --memory 4096 --require-glass --cursor-qa --install-qa --password-qa
+          qemu-img check target/ci-password-install/new-target.qcow2
+          python tests/installed_disk_vm_smoke.py --image target/ci-password-install/new-target.qcow2 --ovmf-code /usr/share/OVMF/OVMF_CODE_4M.fd --ovmf-vars /usr/share/OVMF/OVMF_VARS_4M.fd --out target/ci-password-boot --memory 3000 --terminal-qa --native-services-qa --password-login-qa
+      - uses: actions/upload-artifact@ea165f68c9239cd6f41507e0cbe6e9e48b2e80ef
+        if: always()
+        with:
+          name: veyra-password-first-login-acceptance
+          path: |
+            target/ci-password-install/*.log
+            target/ci-password-install/*.json
+            target/ci-password-boot/*.log
+            target/ci-password-boot/*.json
+            target/ci-password-boot/login-*.ppm
           if-no-files-found: warn
           retention-days: 3

@@ -58,7 +58,7 @@ impl State {
         }
         self.session_end.failure = None;
         eprintln!("session end requested action={action:?}");
-        if action == Action::Restart && std::env::var("VEYRA_NESTED_SUPERVISOR").as_deref() != Ok("1") {
+        if action == Action::Restart && self.native_policy.is_none() && std::env::var("VEYRA_NESTED_SUPERVISOR").as_deref() != Ok("1") {
             eprintln!("session end refused reason=unsupervised");
             return Err(UNSUPERVISED);
         }
@@ -114,6 +114,10 @@ impl State {
     }
     pub(crate) fn session_end_outcome(&self) -> Option<Action> {
         self.session_end.outcome
+    }
+    pub(crate) fn complete_native_logout(&mut self){self.session_end.outcome=Some(Action::Logout);self.running=false;}
+    pub(crate) fn take_native_session_end(&mut self) -> Option<Action> {
+        if self.native_policy.is_some() {self.session_end.outcome.take()} else {None}
     }
     pub(crate) fn take_session_end_logout(&mut self) -> bool {
         if self.session_end.outcome == Some(Action::Logout) {
@@ -205,7 +209,7 @@ impl State {
             self.session_end.outcome = Some(pending.action);
             self.dirty = true;
             eprintln!("session end completed action={:?}",pending.action);
-            if pending.action != Action::Logout {
+            if pending.action != Action::Logout && self.native_policy.is_none() {
                 self.running = false;
             }
             return;

@@ -199,10 +199,12 @@ impl Store {
     }
 }
 
-enum Credential { Demo, Password(Verifier), Unavailable }
+#[derive(Clone)]
+enum Credential { Demo, Password(Verifier), NativePassword(String), Unavailable }
 enum Verification { Valid, Invalid, Unavailable }
 pub(super) struct Auth {
     credential:Credential,
+    native:bool,
     secret:Secret,
     pub(super) field_focused:bool,
     pending:Option<Receiver<Verification>>,
@@ -212,7 +214,7 @@ pub(super) struct Auth {
 }
 impl Default for Auth {
     fn default()->Self {
-        Self { credential:Credential::Demo,secret:Secret::default(),field_focused:false,
+        Self { credential:Credential::Demo,native:false,secret:Secret::default(),field_focused:false,
             pending:None,feedback:SessionAuthFeedback::Ready,retry_until:None,failures:0 }
     }
 }
@@ -229,9 +231,12 @@ impl Auth {
         }
         auth
     }
+    pub(super) fn load_native(policy:&crate::native_session::Policy)->Self {
+        Self { native:true, credential:if policy.password {Credential::NativePassword(policy.user.clone())} else {Credential::Demo}, ..Default::default() }
+    }
     pub(super) fn mode(&self)->SessionAuthMode {
         match self.credential { Credential::Demo=>SessionAuthMode::Demo,
-            Credential::Password(_)=>SessionAuthMode::Password,
+            Credential::Password(_)|Credential::NativePassword(_)=>SessionAuthMode::Password,
             Credential::Unavailable=>SessionAuthMode::Unavailable }
     }
     pub(super) fn view(&self)->SessionAuthView {
@@ -239,7 +244,7 @@ impl Auth {
             let left=t.saturating_duration_since(Instant::now());
             left.as_secs().saturating_add(u64::from(left.subsec_nanos()!=0)).min(u16::MAX as u64) as u16
         });
-        SessionAuthView { mode:self.mode(),masked_len:self.secret.chars().unwrap_or(0).min(MAX_CHARS) as u8,
+        SessionAuthView { mode:self.mode(),native:self.native,masked_len:self.secret.chars().unwrap_or(0).min(MAX_CHARS) as u8,
             field_focused:self.field_focused,feedback:self.feedback,retry_seconds }
     }
     pub(super) fn reset_input(&mut self) {
@@ -255,7 +260,14 @@ impl Auth {
     pub(super) fn can_submit(&self)->bool { self.can_edit() && self.secret.len>0 }
     pub(super) fn char(&mut self,ch:char)->bool {
         if !self.can_edit() || !self.field_focused {return false;}
-        let changed=self.secret.push(ch);
+        let changed=if self.native {
+            if ch.is_control() {false} else {
+                let mut bytes=[0u8;4];let len=ch.encode_utf8(&mut bytes).len();
+                let ok=self.secret.len+len<=MAX_BYTES;
+                if ok {for byte in &bytes[..len] {self.secret.push_byte(*byte);}}
+                cleanse(&mut bytes);ok
+            }
+        } else {self.secret.push(ch)};
         if changed {self.feedback=SessionAuthFeedback::Ready;}
         changed
     }
@@ -265,12 +277,11 @@ impl Auth {
     pub(super) fn clear_input(&mut self) { self.secret.clear(); }
     pub(super) fn submit(&mut self)->bool {
         if !self.can_submit() {return false;}
-        let Credential::Password(verifier)=&self.credential else {return false;};
-        let verifier=verifier.clone();
+        let verifier=self.credential.clone();
         let secret=std::mem::take(&mut self.secret);
         let (tx,rx)=mpsc::sync_channel(1);
         match std::thread::Builder::new().name("veyra-session-auth".into()).spawn(move || {
-            let result=match verifier.check(&secret) {
+            let result=match match verifier {Credential::Password(v)=>v.check(&secret),Credential::NativePassword(user)=>crate::native_pam::verify(&user,secret.as_bytes()),_=>Err(invalid())} {
                 Ok(true)=>Verification::Valid,Ok(false)=>Verification::Invalid,Err(_)=>Verification::Unavailable,
             };
             drop(secret); // cleanse before signalling result

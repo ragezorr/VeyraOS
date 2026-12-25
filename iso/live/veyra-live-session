@@ -4,8 +4,11 @@ set -euo pipefail
 umask 077
 [[ $(id -u) == 1000 && -t 0 && -d "${XDG_RUNTIME_DIR:?}" && -O "$XDG_RUNTIME_DIR" ]] || exit 1
 [[ "$(cat /sys/class/tty/tty0/active)" == tty1 ]] || exit 1
+if grep -Eq '(^| )veyra\.diagnostics=1( |$)' /proc/cmdline; then exit 1; fi
 for _ in {1..100}; do [[ -S /run/seatd.sock ]] && break; sleep .1; done
 [[ -S /run/seatd.sock ]] || exit 1
+source /opt/veyra/veyra-desktop-services
+veyra_start_desktop_services
 # Never inherit a host or user's pack. Verify the immutable bundled bytes and
 # place them in the new session's private directory with required permissions.
 cd /opt/veyra/colloid-core
@@ -15,9 +18,32 @@ cp -R -- . "$pack"
 find "$pack" -type d -exec chmod 700 {} +
 find "$pack" -type f -exec chmod 600 {} +
 echo "VEYRA_LIVE_ARTWORK=colloid-core-verified"
+# Network can become available a little later than the first graphical
+# frame. Nonessential checks must never delay the offline welcome screen.
+veyra_live_network_probe() {
+    local permissions ready tries action
+    for tries in {1..8}; do
+        if permissions=$(timeout 2 /usr/bin/nmcli -t -f PERMISSION,VALUE general permissions 2>/dev/null); then
+            ready=true
+            for action in enable-disable-wifi wifi.scan network-control settings.modify.system; do
+                grep -Fxq "org.freedesktop.NetworkManager.$action:yes" <<<"$permissions" || ready=false
+            done
+            if [[ $ready == true ]]; then echo VEYRA_LIVE_NETWORK=ready; return 0; fi
+        fi
+        sleep .3
+    done
+    echo VEYRA_LIVE_NETWORK=permissions-unavailable
+}
+veyra_live_network_probe </dev/null &
 cd "$HOME"
+args=(--native-desktop --open-installer)
+return_login=/run/veyra-native-return/login
+if [[ -f "$return_login" && ! -L "$return_login" && -O "$return_login" ]]; then
+    rm -- "$return_login"
+    args=(--native-desktop --login-screen)
+fi
 exec env -u DISPLAY -u WAYLAND_DISPLAY -u WAYLAND_SOCKET \
     LIBSEAT_BACKEND=seatd VEYRA_COLLOID_ICON_THEME="$pack" \
-    VEYRA_EXPERIMENTAL_DRM=1 VEYRA_NATIVE_TRACE=1 VEYRA_DESKTOP_TRACE=1 \
-    VEYRA_INSTALLER_TRACE=1 VEYRA_SYSTEM_CONTROLS=readonly \
-    /opt/veyra/bin/veyra-compositor --native-desktop --open-installer
+    VEYRA_EXPERIMENTAL_DRM=1 VEYRA_NATIVE_TRACE=1 VEYRA_DESKTOP_TRACE=1 VEYRA_SESSION_RENDER_TRACE=1 \
+    VEYRA_INSTALLER_TRACE=1 VEYRA_SYSTEM_CONTROLS=all-live \
+    /opt/veyra/bin/veyra-compositor "${args[@]}"

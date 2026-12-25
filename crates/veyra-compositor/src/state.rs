@@ -35,6 +35,7 @@ mod window_title_click;
 mod workspace_overlay;
 #[path = "xdg_popup_runtime.rs"]
 mod xdg_popup_runtime;
+use std::collections::BTreeMap;
 use crate::window_resize::{self, Bounds as ResizeBounds, Edges as ResizeEdges};
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::{
@@ -47,7 +48,7 @@ use smithay::{
     },
     delegate_compositor, delegate_data_device, delegate_output, delegate_seat, delegate_shm,
     delegate_xdg_shell,
-    desktop::{PopupKind, PopupManager, Window, WindowSurfaceType},
+    desktop::{PopupKind, PopupManager, Window, WindowSurfaceType, space::SpaceElement},
     input::{
         Seat, SeatHandler, SeatState,
         keyboard::{FilterResult, keysyms},
@@ -60,7 +61,7 @@ use smithay::{
     },
     reexports::wayland_server::{
         Client, DataInit, Dispatch, DisplayHandle, Resource,
-        backend::ClientData,
+        backend::{ClientData, GlobalId},
         delegate_dispatch, delegate_global_dispatch,
         protocol::{wl_buffer::WlBuffer, wl_seat::WlSeat, wl_surface::WlSurface},
     },
@@ -744,6 +745,11 @@ pub struct State {
     )>,
     seat: Seat<Self>,
     output: Output,
+    output_global: GlobalId,
+    retired_output_globals: Vec<(GlobalId,Instant)>,
+    output_layout: Option<crate::output_layout::OutputLayout>,
+    output_modes: Vec<(veyra_ui::display_ipc::DisplayPlacement,Size<i32,Physical>,i32)>,
+    secondary_outputs: BTreeMap<u32,(Output,GlobalId)>,
     popups: PopupManager,
     xdg_popups: xdg_popup_runtime::Runtime,
     pub(crate) popup_scene_revision: u64,
@@ -753,6 +759,9 @@ pub struct State {
     spaces: crate::spaces::Spaces<Window>,
     session: Option<session_runtime::Session>,
     session_gate: session_modal::SessionGate,
+    pub(crate) native_policy: Option<crate::native_session::Policy>,
+    pub(crate) native_login_screen:bool,
+    native_resume_offset: Option<i64>,
     input_sources: input_sources_runtime::Runtime,
     session_end: session_end_runtime::Controller,
     space_slide: Option<spaces_runtime::SpaceSlide>,
@@ -813,6 +822,7 @@ pub struct State {
     control_slider: Option<control_ipc_runtime::ActiveSlider>,
     control_sequence: u64,
     control_ipc: veyra_ui::system_control_ipc::Snapshot,
+    display_request: Option<(u32,u64,veyra_ui::display_ipc::DisplayRequest)>,
     control_worker_revision: u64,
     control_interest_mask: u8,
     control_wait_mask: u8,
@@ -842,7 +852,7 @@ impl State {
                 model: "Nested Wayland".into(),
             },
         );
-        output.create_global::<Self>(dh);
+        let output_global=output.create_global::<Self>(dh);
         Ok(Self {
             display_handle: dh.clone(),
             compositor: CompositorState::new::<Self>(dh),
@@ -852,6 +862,11 @@ impl State {
             seats,
             seat,
             output,
+            output_global,
+            retired_output_globals:Vec::new(),
+            output_layout: None,
+            output_modes: Vec::new(),
+            secondary_outputs: BTreeMap::new(),
             popups: PopupManager::default(),
             xdg_popups: Default::default(),
             popup_scene_revision: 0,
@@ -863,6 +878,9 @@ impl State {
             spaces: Default::default(),
             session: None,
             session_gate: session_modal::SessionGate::default(),
+            native_policy: None,
+            native_login_screen:false,
+            native_resume_offset: None,
             input_sources: input_sources_runtime::Runtime::default(),
             session_end: session_end_runtime::Controller::default(),
             space_slide: None,
@@ -923,6 +941,7 @@ impl State {
             control_slider: None,
             control_sequence: 0,
             control_ipc: Default::default(),
+            display_request: None,
             control_worker_revision: 0,
             control_interest_mask: 0,
             control_wait_mask: 0,
@@ -962,6 +981,10 @@ impl State {
             (size.h as f64 / self.scale).round() as i32,
         )
             .into();
+        if self.output_layout.is_some() {
+            self.dirty = true;
+            return;
+        }
         let mode = Mode {
             size,
             refresh,
@@ -1011,7 +1034,214 @@ impl State {
             self.trace_session_geometry();
         }
     }
+    /// Apply a real selected scanout layout. The primary shell keeps its local
+    /// dimensions; additional output globals advertise their own origin/mode.
+    pub(crate) fn reconcile_output_layout(&mut self, heads: &[(veyra_ui::display_ipc::DisplayPlacement,Size<i32,Physical>,i32)]) -> Result<(),Box<dyn std::error::Error>> {
+        use crate::output_layout::{OutputLayout, OutputSpec};
+        if heads.is_empty() { return Ok(()); }
+        let specs:Vec<_>=heads.iter().map(|&(p,physical,_)|(OutputSpec{id:p.config.output,physical,scale_percent:p.config.scale_percent},(p.x,p.y).into())).collect();
+        let next=OutputLayout::new(&specs,heads[0].0.config.output)?;
+        if next.primary().logical.loc!=(0,0).into(){return Err("Primary logical output must start at origin".into());}
+        let primary=next.primary();
+        let scale=f64::from(primary.spec.scale_percent)/100.;
+        if self.output_layout.as_ref()==Some(&next) && self.output_modes==heads{
+            if self.extent!=primary.logical.size||self.scale!=scale{
+                self.resize_with_refresh(primary.spec.physical,scale,heads[0].2);
+            }
+            return Ok(());
+        }
+        let old=self.output_layout.clone();
+        if self.extent!=primary.logical.size||self.scale!=scale{
+            self.resize_with_refresh(primary.spec.physical,scale,heads[0].2);
+        }
+        let old_primary=old.as_ref().map(|l|l.primary().spec.id);
+        if old_primary!=Some(primary.spec.id){
+            // A primary designation does not destroy a surviving wl_output.
+            // Transfer its existing global and retain the old one as a secondary
+            // until topology reconciliation determines whether it remains visible.
+            let (output,global)=self.secondary_outputs.remove(&primary.spec.id).unwrap_or_else(||{
+                let output=Output::new(format!("VEYRA-DISPLAY-{}",primary.spec.id),PhysicalProperties{
+                    size:(0,0).into(),subpixel:Subpixel::Unknown,make:"Veyra".into(),model:"Native display".into()
+                });
+                let global=output.create_global::<Self>(&self.display_handle);
+                (output,global)
+            });
+            let previous_global=std::mem::replace(&mut self.output_global,global);
+            let previous_output=std::mem::replace(&mut self.output,output);
+            if let Some(id)=old_primary{
+                self.secondary_outputs.insert(id,(previous_output,previous_global));
+            }else{
+                self.display_handle.disable_global::<Self>(previous_global.clone());
+                self.retired_output_globals.push((previous_global,Instant::now()+Duration::from_secs(3)));
+            }
+        }
+        let primary_mode=Mode{size:primary.spec.physical,refresh:heads[0].2};
+        self.output.change_current_state(Some(primary_mode),Some(Transform::Normal),Some(Scale::Fractional(scale)),Some(primary.logical.loc));
+        self.output.set_preferred(primary_mode);
+        // Stop captured movement when its coordinate topology changes. Do
+        // not drop keyboard focus: that would erroneously cancel mode trials.
+        self.drag=None;
+        self.finish_edge_resize(SERIAL_COUNTER.next_serial(),0);
+        self.close_dock_context();
+        self.cancel_dock_drag();
+        self.dismiss_xdg_grab(SERIAL_COUNTER.next_serial(),0);
+        self.set_status_open(None);
+        let vanished:Vec<_>=self.secondary_outputs.keys().copied().filter(|&id|next.get(id).is_none()).collect();
+        for id in vanished {
+            if let Some((output,global))=self.secondary_outputs.remove(&id) {
+                for tile in &self.tiles { tile.window.output_leave(&output); }
+                self.display_handle.disable_global::<Self>(global.clone());
+                // Clients may still be binding the just-removed registry
+                // entry. Delay actual destruction to avoid protocol errors.
+                self.retired_output_globals.push((global,Instant::now()+Duration::from_secs(3)));
+            }
+        }
+        for head in next.outputs().iter().skip(1) {
+            let (output,_)=self.secondary_outputs.entry(head.spec.id).or_insert_with(||{
+                let out=Output::new(format!("VEYRA-DISPLAY-{}",head.spec.id),PhysicalProperties{
+                    size:(0,0).into(),subpixel:Subpixel::Unknown,make:"Veyra".into(),model:"Native display".into()
+                });
+                let global=out.create_global::<Self>(&self.display_handle);
+                (out,global)
+            });
+            let refresh=heads.iter().find(|(p,_,_)|p.config.output==head.spec.id).map(|h|h.2).ok_or("Missing native output timing")?;
+            let mode=Mode{size:head.spec.physical,refresh};
+            output.change_current_state(Some(mode),Some(Transform::Normal),Some(Scale::Fractional(f64::from(head.spec.scale_percent)/100.)),Some(head.logical.loc));
+            output.set_preferred(mode);
+        }
+        let primary_work=self.maximized_placement();
+        let primary_id=next.primary().spec.id;
+        if let Some(old)=old.as_ref() {
+            for tile in &mut self.tiles {
+                if let Some(normal)=tile.normal_placement.as_mut(){
+                    *normal=Self::remap_saved_placement(*normal,old,&next,primary_work).0;
+                }
+                if let Some(saved)=tile.fullscreen_return.as_mut(){
+                    saved.remap(old,&next,primary_work);
+                }
+                let outer=tile.outer_geometry_rect();
+                let from=old.for_window(outer);
+                let to=next.get(from.spec.id).unwrap_or_else(||next.for_window(outer));
+                if from.logical==to.logical && from.spec.id==to.spec.id
+                    && (from.spec.id==old.primary().spec.id)==(to.spec.id==primary_id){continue;}
+                let work=if to.spec.id==primary_id {primary_work} else {Placement{pos:to.logical.loc,size:to.logical.size}};
+                let mode=tile.requested_mode();
+                if mode==WindowMode::Fullscreen {
+                    Self::request_placement(tile,Placement{pos:to.logical.loc,size:to.logical.size},mode,None);
+                } else if mode!=WindowMode::Normal {
+                    let target=tile.content_placement(Self::arranged_placement(work,mode));
+                    if mode==WindowMode::Fill||tile.size_bounds().permits(target.size) {
+                        Self::request_placement(tile,target,mode,None);
+                    } else {
+                        tile.pending_placement=None;
+                        tile.mode=WindowMode::Normal;
+                        let target=Self::relocate_output_origin(tile,outer,from.logical,to.logical,work);
+                        Self::request_placement(tile,Placement{pos:target,size:tile.window.geometry().size},WindowMode::Normal,None);
+                    }
+                } else {
+                    let target=Self::relocate_output_origin(tile,outer,from.logical,to.logical,work);
+                    let delta=target-tile.pos;
+                    tile.pos=target;
+                    if let Some(pending)=tile.pending_placement.as_mut(){pending.placement.pos+=delta;}
+                }
+            }
+        }
+        let pointed=old.as_ref().and_then(|l|l.at(self.pointer_pos)).and_then(|old_head|
+            next.get(old_head.spec.id).map(|new_head|self.pointer_pos-old_head.logical.loc.to_f64()+new_head.logical.loc.to_f64()))
+            .unwrap_or(self.pointer_pos);
+        self.pointer_pos=next.project_pointer(pointed).unwrap_or((0.,0.).into());
+        self.output_modes=heads.to_vec();
+        self.output_layout=Some(next);
+        self.sync_output_membership();
+        self.refresh_pointer_focus(SERIAL_COUNTER.next_serial(),0);
+        self.dirty=true;
+        Ok(())
+    }
+
+    fn remap_saved_placement(saved:Placement,old:&crate::output_layout::OutputLayout,next:&crate::output_layout::OutputLayout,primary_work:Placement)->(Placement,Size<i32,Logical>){
+        let rect=Rectangle::new(saved.pos,saved.size);
+        let from=old.for_window(rect);
+        let to=next.get(from.spec.id).unwrap_or_else(||next.for_window(rect));
+        if from.logical==to.logical&&from.spec.id==to.spec.id
+            &&(from.spec.id==old.primary().spec.id)==(to.spec.id==next.primary().spec.id){
+            return (saved,to.logical.size);
+        }
+        let work=if to.spec.id==next.primary().spec.id{primary_work}else{Placement{pos:to.logical.loc,size:to.logical.size}};
+        let wanted=to.logical.loc+saved.pos-from.logical.loc;
+        let x=wanted.x.clamp(work.pos.x,(work.pos.x+work.size.w-saved.size.w.min(work.size.w)).max(work.pos.x));
+        let y=wanted.y.clamp(work.pos.y,(work.pos.y+work.size.h-saved.size.h.min(work.size.h)).max(work.pos.y));
+        (Placement{pos:(x,y).into(),size:saved.size},to.logical.size)
+    }
+    fn relocate_output_origin(tile:&Tile,outer:Rectangle<i32,Logical>,from:Rectangle<i32,Logical>,to:Rectangle<i32,Logical>,work:Placement)->Point<i32,Logical>{
+        let desired=to.loc+outer.loc-from.loc;
+        let end=work.pos+Point::<i32,Logical>::from((work.size.w,work.size.h));
+        let x=desired.x.clamp(work.pos.x,(end.x-outer.size.w.min(work.size.w).max(1)).max(work.pos.x));
+        let y=desired.y.clamp(work.pos.y,(end.y-outer.size.h.min(work.size.h).max(1)).max(work.pos.y));
+        tile.pos+Point::<i32,Logical>::from((x-outer.loc.x,y-outer.loc.y))
+    }
+
+    pub(crate) fn output_layout(&self)->Option<&crate::output_layout::OutputLayout>{self.output_layout.as_ref()}
+
+    pub(crate) fn sync_output_membership(&self) {
+        let Some(layout)=self.output_layout.as_ref() else{return};
+        for tile in &self.tiles {
+            let mut bbox=tile.window.bbox_with_popups();
+            bbox.loc+=tile.pos;
+            for placement in layout.outputs() {
+                let output=if placement.spec.id==layout.primary().spec.id {&self.output} else {
+                    let Some((output,_))=self.secondary_outputs.get(&placement.spec.id) else{continue}; output
+                };
+                if self.tile_visible_on_output(tile,placement.logical.loc) && let Some(mut overlap)=bbox.intersection(placement.logical) {
+                    overlap.loc-=tile.pos;
+                    tile.window.output_enter(output,overlap);
+                } else {
+                    tile.window.output_leave(output);
+                }
+            }
+        }
+    }
+    fn window_output_rect(&self,tile:&Tile)->Rectangle<i32,Logical>{
+        self.output_layout.as_ref().map_or(Rectangle::from_size(self.extent),|l|l.for_window(tile.outer_geometry_rect()).logical)
+    }
+    fn workspace_for_tile(&self,tile:&Tile)->Placement {
+        let rect=self.window_output_rect(tile);
+        if rect.loc==(0,0).into(){self.maximized_placement()}else{Placement{pos:rect.loc,size:rect.size}}
+    }
+    fn pointer_output_origin(&self)->Point<i32,Logical>{
+        self.output_layout.as_ref().and_then(|l|l.at(self.pointer_pos)).map_or((0,0).into(),|p|p.logical.loc)
+    }
+    pub(crate) fn fullscreen_owner_on_output(&self,origin:Point<i32,Logical>)->Option<&Window>{
+        if let Some(owner)=self.fullscreen_owner(){
+            if self.tiles.iter().find(|t|&t.window==owner).is_some_and(|t|self.window_output_rect(t).loc==origin){
+                return Some(owner);
+            }
+        }
+        if !self.output_layout.as_ref().is_some_and(|l|l.outputs().len()>1){return None;}
+        let layout=self.output_layout.as_ref().unwrap();
+        let viewport=layout.outputs().iter().find(|p|p.logical.loc==origin)?.logical;
+        let tile=self.tiles.iter().rev().find(|t|self.tile_visible(t)&&t.outer_geometry_rect().intersection(viewport).is_some())?;
+        if tile.mode==WindowMode::Fullscreen&&self.window_output_rect(tile).loc==origin{Some(&tile.window)}else{None}
+    }
+    pub(crate) fn tile_visible_on_output(&self,tile:&Tile,origin:Point<i32,Logical>)->bool {
+        self.tile_visible(tile)&&self.fullscreen_owner_on_output(origin).is_none_or(|w|self.fullscreen_member(&tile.window,w))
+    }
+    pub(crate) fn tile_present_on_any_output(&self,tile:&Tile)->bool{
+        let Some(layout)=self.output_layout.as_ref()else{return self.tile_frame_visible(tile);};
+        let mut bbox=tile.window.bbox_with_popups();bbox.loc+=tile.pos;
+        layout.outputs().iter().any(|p|self.tile_visible_on_output(tile,p.logical.loc)&&bbox.intersection(p.logical).is_some())
+    }
+    pub(crate) fn pointer_on_primary(&self)->bool {self.pointer_output_origin()==(0,0).into()}
+    pub(crate) fn clamp_modal_pointer_to_primary(&mut self){
+        if self.output_layout.is_some() {
+            self.pointer_pos=crate::display_backend::relative_pointer_position(self.pointer_pos,(0.,0.).into(),self.extent).unwrap_or((0.,0.).into());
+        }
+    }
+
     pub fn housekeep(&mut self) {
+        let now=Instant::now();
+        self.retired_output_globals.retain(|(global,until)|{
+            if now>=*until{self.display_handle.remove_global::<Self>(global.clone());false}else{true}
+        });
         self.popups.cleanup();
         self.reconcile_xdg_grab();
         self.validate_workspace();
@@ -1202,20 +1432,12 @@ impl State {
         {
             return;
         }
-        let work = self.maximized_placement();
+        let parent_tile=top.parent().filter(|parent|parent!=child&&parent.client().as_ref()==Some(&client)).and_then(|parent|
+            self.tiles.iter().find(|other|other.mapped&&other.window.toplevel().is_some_and(|p|p.wl_surface()==&parent)));
+        let actual_parent=parent_tile.is_some();
+        let work = parent_tile.map_or_else(||self.workspace_for_tile(tile),|parent|self.workspace_for_tile(parent));
         let bounds = Rectangle::new(work.pos, work.size);
         let outer = tile.outer_geometry_rect();
-        let actual_parent = top.parent().is_some_and(|parent| {
-            parent != *child
-                && parent.client().as_ref() == Some(&client)
-                && self.tiles.iter().any(|other| {
-                    other.mapped
-                        && other
-                            .window
-                            .toplevel()
-                            .is_some_and(|p| p.wl_surface() == &parent)
-                })
-        });
         if !actual_parent {
             if outer.size.w <= work.size.w || outer.size.h <= work.size.h {
                 return;
@@ -1274,14 +1496,18 @@ impl State {
         };
         let owner_window = owner.window.clone();
         let layout = self.dock_layout();
-        let pos = files_progress_position(
-            (owner.pos.x, owner.pos.y),
+        let output=self.window_output_rect(owner);
+        let primary=output.loc==(0,0).into();
+        let owner_local=owner.pos-output.loc;
+        let local = files_progress_position(
+            (owner_local.x, owner_local.y),
             owner.window.geometry().size.w,
             window.geometry().size,
-            self.extent,
-            layout.bar().height as i32,
-            layout.dock().y,
+            output.size,
+            if primary{layout.bar().height as i32}else{0},
+            if primary{layout.dock().y}else{output.size.h},
         );
+        let pos=(local.0+output.loc.x,local.1+output.loc.y);
         if let Some(idx) = self.tiles.iter().position(|tile| &tile.window == window) {
             let mut tile = self.tiles.remove(idx);
             tile.pos = pos.into();
@@ -1765,12 +1991,20 @@ impl State {
         let placement = if mode == WindowMode::Normal {
             let mut normal = tile.normal_placement?;
             let (min_y, max_y) = self.move_y_bounds();
-            normal.pos = Self::clamp_tile_origin(tile, self.extent, normal.pos, min_y, max_y);
+            if self.output_layout.is_some(){
+                let layout=self.output_layout.as_ref().unwrap();
+                let head=layout.for_window(Rectangle::new(normal.pos,normal.size));
+                let work=if head.logical.loc==(0,0).into(){self.maximized_placement()}else{Placement{pos:head.logical.loc,size:head.logical.size}};
+                normal.pos=(normal.pos.x.clamp(work.pos.x,(work.pos.x+work.size.w-normal.size.w.min(work.size.w)).max(work.pos.x)),
+                            normal.pos.y.clamp(work.pos.y,(work.pos.y+work.size.h-normal.size.h.min(work.size.h)).max(work.pos.y))).into();
+            }else{
+                normal.pos = Self::clamp_tile_origin(tile, self.extent, normal.pos, min_y, max_y);
+            }
             normal
         } else {
             let normal = tile.placement();
             let target =
-                tile.content_placement(Self::arranged_placement(self.maximized_placement(), mode));
+                tile.content_placement(Self::arranged_placement(self.workspace_for_tile(tile), mode));
             if normal.size.w <= 0
                 || normal.size.h <= 0
                 || (mode != WindowMode::Fill && !tile.size_bounds().permits(target.size))
@@ -6483,7 +6717,7 @@ impl State {
         if self.animated_window_at_pointer() {
             return None;
         }
-        let owner = self.fullscreen_owner();
+        let owner = self.fullscreen_owner_on_output(self.pointer_output_origin());
         for tile in self.tiles.iter().rev().filter(|tile| {
             self.tile_visible(tile) && owner.is_none_or(|w| self.fullscreen_member(&tile.window, w))
         }) {
@@ -6638,7 +6872,7 @@ impl State {
         if self.session_input_blocked() {
             return None;
         }
-        let owner = self.fullscreen_owner();
+        let owner = self.fullscreen_owner_on_output(self.pointer_output_origin());
         for tile in self.tiles.iter().rev().filter(|tile| {
             self.tile_visible(tile) && owner.is_none_or(|w| self.fullscreen_member(&tile.window, w))
         }) {
@@ -6720,8 +6954,11 @@ impl State {
         let primary_before = self
             .session_input_blocked()
             .then(|| self.session_primary_feedback());
+        let moved=self.pointer_pos!=position;
         self.pointer_pos = position;
+        if moved&&self.output_layout.is_some(){self.dirty=true;}
         if let Some(before) = primary_before {
+            if moved{self.session_secure_pointer_moved();}
             self.session_feedback_changed(before);
             return;
         }
@@ -6779,16 +7016,20 @@ impl State {
         let over_banner = self.banner_occludes_pointer();
         self.update_banner_hover(over_banner, Instant::now());
         let (min_y, max_y) = self.move_y_bounds();
+        let pointer_head=self.output_layout.as_ref().and_then(|l|l.at(self.pointer_pos)).copied();
         if let Some((window, delta)) = &self.drag {
             if let Some(t) = self.tiles.iter_mut().find(|t| t.window == *window) {
                 let p = self.pointer_pos - *delta;
-                t.pos = Self::clamp_tile_origin(
-                    t,
-                    self.extent,
-                    (p.x.round() as i32, p.y.round() as i32).into(),
-                    min_y,
-                    max_y,
-                );
+                let desired:Point<i32,Logical>=(p.x.round() as i32,p.y.round() as i32).into();
+                t.pos=if let Some(head)=pointer_head{
+                    // Keep the grabbed title on its owning output, allow
+                    // the body to cross a shared boundary continuously.
+                    let local=desired-head.logical.loc;
+                    let (top,bottom)=if head.logical.loc==(0,0).into(){(min_y,max_y)}else{(0,(head.logical.size.h-48).max(0))};
+                    let clamped=Self::clamp_tile_origin(t,head.logical.size,local,top,bottom)+head.logical.loc;
+                    let extent=self.output_layout.as_ref().unwrap().bounds();
+                    (desired.x.clamp(extent.loc.x,(extent.loc.x+extent.size.w-96).max(extent.loc.x)),clamped.y).into()
+                }else{Self::clamp_tile_origin(t,self.extent,desired,min_y,max_y)};
                 self.dirty = true;
             }
         }
@@ -7099,14 +7340,24 @@ impl State {
                 }
             }
             input::InputEvent::PointerMotionAbsolute { event } => {
-                self.pointer_motion(event.position_transformed(self.extent), serial, event.time_msec());
+                let fixture=cfg!(debug_assertions)&&std::env::var("VEYRA_EXTENDED_TEST").as_deref()==Ok("1")
+                    &&std::env::var("VEYRA_TEST_XVFB").as_deref()==Ok("1")
+                    &&std::env::var("VEYRA_SYSTEM_CONTROLS").as_deref()==Ok("fixture")
+                    &&std::env::var_os("DISPLAY").is_some()
+                    &&std::env::var_os("WAYLAND_DISPLAY").is_none()&&std::env::var_os("WAYLAND_SOCKET").is_none();
+                let target=if fixture&&!self.session_input_blocked()&&!self.workspace_modal(){
+                    self.output_layout.as_ref().and_then(|l|l.project_pointer(event.position_transformed(l.bounds().size)+l.bounds().loc.to_f64()))
+                        .unwrap_or_else(||event.position_transformed(self.extent))
+                }else{event.position_transformed(self.extent)};
+                self.pointer_motion(target,serial,event.time_msec());
             }
             input::InputEvent::PointerMotion { event } => {
                 // Winit supplies absolute coordinates; libinput supplies accelerated
                 // relative deltas from physical mice and touchpads.
-                if let Some(position) = crate::display_backend::relative_pointer_position(
-                    self.pointer_pos, event.delta(), self.extent,
-                ) {
+                let position=if let Some(layout)=self.output_layout.as_ref().filter(|_|!self.session_input_blocked()&&!self.workspace_modal()) {
+                    layout.relative_pointer(self.pointer_pos,event.delta())
+                }else{crate::display_backend::relative_pointer_position(self.pointer_pos,event.delta(),self.extent)};
+                if let Some(position)=position {
                     self.pointer_motion(position, serial, event.time_msec());
                 }
             }
@@ -7606,10 +7857,10 @@ impl CompositorHandler for State {
                 if next && !t.mapped {
                     first = Some(t.window.clone());
                     eprintln!("client surface mapped {}x{}", size.w, size.h);
-                    self.output.enter(&root);
+                    if self.output_layout.is_none(){self.output.enter(&root);}
                 }
                 if !next && t.mapped {
-                    self.output.leave(&root);
+                    if self.output_layout.is_none(){self.output.leave(&root);}
                     t.minimized = false;
                     t.dock_hidden = false;
                     t.normal_placement = None;
@@ -7733,8 +7984,9 @@ impl CompositorHandler for State {
                 // Current client pixels have now committed the negotiated mode.
                 // If an already arranged window changed chrome, adjust its
                 // content configure to reserve (or relinquish) the header.
-                let workspace = self.maximized_placement();
+                let workspace = self.tiles.iter().find(|tile|tile.window==window).map_or(self.maximized_placement(),|t|self.workspace_for_tile(t));
                 let extent = self.extent;
+                let native_layout=self.output_layout.is_some();
                 let (min_y, max_y) = self.move_y_bounds();
                 if let Some(tile) = self.tiles.iter_mut().find(|tile| tile.window == window) {
                     let mode = tile.requested_mode();
@@ -7752,7 +8004,7 @@ impl CompositorHandler for State {
                         {
                             Self::request_placement(tile, target, mode, None);
                         }
-                    } else {
+                    } else if !native_layout {
                         tile.pos = Self::clamp_tile_origin(tile, extent, tile.pos, min_y, max_y);
                     }
                 }
@@ -7963,7 +8215,9 @@ impl State {
         } else {
             DecorationMode::ServerSide
         };
-        let workspace = self.maximized_placement();
+        let found=self.tiles.iter().find(|tile|tile.window.toplevel().is_some_and(|top|top.wl_surface()==surface));
+        let workspace=found.map_or_else(||self.maximized_placement(),|t|self.workspace_for_tile(t));
+        let output=found.map_or(Rectangle::from_size(self.extent),|t|self.window_output_rect(t));
         let height = if mode == DecorationMode::ServerSide {
             SSD_HEIGHT
         } else {
@@ -7981,8 +8235,8 @@ impl State {
         let target = arranged.map(|arranged| {
             let target = if arranged == WindowMode::Fullscreen {
                 Placement {
-                    pos: (0, 0).into(),
-                    size: self.extent,
+                    pos: output.loc,
+                    size: output.size,
                 }
             } else {
                 frame_content_placement(Self::arranged_placement(workspace, arranged), height)
@@ -8177,9 +8431,13 @@ impl XdgShellHandler for State {
     fn fullscreen_request(
         &mut self,
         surface: ToplevelSurface,
-        _output: Option<smithay::reexports::wayland_server::protocol::wl_output::WlOutput>,
+        output: Option<smithay::reexports::wayland_server::protocol::wl_output::WlOutput>,
     ) {
-        self.set_fullscreen(&surface, true, false);
+        let target=output.as_ref().and_then(|resource|self.output_layout.as_ref().and_then(|l|{
+            if self.output.owns(resource){Some(l.primary().logical)}
+            else{self.secondary_outputs.iter().find(|(_, (o,_))|o.owns(resource)).and_then(|(id,_)|l.get(*id)).map(|p|p.logical)}
+        }));
+        self.set_fullscreen_on(&surface,true,false,target);
     }
     fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
         self.set_fullscreen(&surface, false, false);

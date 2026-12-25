@@ -5,7 +5,7 @@ The provided QCOW2 stays read-only through a fresh overlay. A second *writable*
 virtual disk with sentinels must remain byte-identical. This tests installed
 boot, NOT real installer erasure, and never passes through physical disks.
 """
-import argparse, hashlib, json, os, shutil, socket, subprocess, tempfile, time
+import argparse, hashlib, json, os, re, shutil, socket, subprocess, tempfile, time
 from pathlib import Path
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -48,7 +48,8 @@ def run(a):
           '-drive','if=none,id=witness,format=raw,file='+str(witness),
           '-device','virtio-blk-pci,drive=witness,serial=VEYRA_QA_WITNESS',
           '-serial','file:'+str(log),'-qmp','unix:'+str(path)+',server=on,wait=off']
-        if a.terminal_qa: argv+=['-device','virtio-tablet-pci']
+        if a.terminal_qa or a.native_services_qa: argv+=['-device','virtio-tablet-pci']
+        if a.native_services_qa: argv+=['-audiodev','none,id=qa_audio','-device','intel-hda','-device','hda-duplex,audiodev=qa_audio']
         proc=subprocess.Popen(argv,stdout=qlog,stderr=qlog,stdin=subprocess.DEVNULL)
         def read():return log.read_text(errors='replace') if log.exists() else ''
         def wait(pred,desc,timeout):
@@ -73,7 +74,9 @@ def run(a):
                         if 'error' in r:raise RuntimeError(r)
                         if 'return' in r:return r['return']
                 def booted(t,count):
-                    return t.count('VEYRA_INSTALLED_ARTWORK=colloid-core-verified')>=count and t.count('desktop frame ready')>=count and t.count('dock glass gpu active')>=count
+                    graphics = t.count('VEYRA_INSTALLED_ARTWORK=colloid-core-verified')>=count and t.count('desktop frame ready')>=count and t.count('dock glass gpu active')>=count
+                    services = all(t.count(marker)>=count for marker in ('VEYRA_NATIVE_SESSION=ready','VEYRA_NATIVE_AUDIO=ready','VEYRA_NATIVE_AUDIO_SINK=ready'))
+                    return graphics and (not a.native_services_qa or services)
                 def capture(name):
                     f=out/(name+'.ppm')
                     qmp('screendump',{'filename':str(f)})
@@ -82,21 +85,72 @@ def run(a):
                         dims=tuple(map(int,g.readline().split()));assert g.readline().strip()==b'255'
                         pixels=g.read();assert len(pixels)==dims[0]*dims[1]*3 and len(set(pixels))>10
                     return dims
+                def send_keys(keys):
+                    for key in keys:
+                        qmp('send-key',{'keys':[{'type':'qcode','data':key}],'hold-time':80});time.sleep(.25)
+                def sign_in(mark,number):
+                    if a.password_login_qa:
+                        wait(lambda t:'VEYRA_GREETER=ready' in t[mark:], 'Isolated password greeter',180)
+                        time.sleep(1);capture(f'login-{number}-before')
+                        assert 'desktop frame ready' not in read()[mark:]
+                        if number==1:
+                            send_keys([*"wrong","ret"])
+                            wait(lambda t:'VEYRA_GREETER=auth-rejected' in t[mark:],"Wrong password rejected",60)
+                            assert 'desktop frame ready' not in read()[mark:]
+                            time.sleep(2)
+                        send_keys([*"veyra","ret"])
+                        wait(lambda t:'VEYRA_GREETER=authenticated' in t[mark:],"Real greetd/PAM success",60)
+                    elif a.first_login:
+                        wait(lambda t:'session secure frame screen=Login' in t[mark:] and 'ui=1 clients=0' in t[mark:], 'Passwordless first-login screen',180)
+                        time.sleep(.5);capture(f'login-{number}-before')
+                        send_keys(["tab","ret"])
+                        wait(lambda t:'session screen Login->Desktop' in t[mark:],"Explicit passwordless sign-in",90)
                 qmp('qmp_capabilities')
+                sign_in(0,1)
                 t=wait(lambda t:booted(t,1),'Installed disk first UEFI boot',300)
                 time.sleep(1)
                 dims=capture('01-installed-boot')
                 # Firmware reset is in the isolated guest only. Verify reboot of
                 # the same independent ESP/root. No attempt to reboot host.
-                qmp('system_reset')
+                mark=len(read())
+                if a.native_services_qa and not a.password_login_qa:
+                    from native_power_vm_qa import controller
+                    lock,power=controller(qmp,read,wait,dims)
+                    lock();power('Sleep',False);power('Restart',False)
+                    mark=power('Restart')
+                else: qmp('system_reset')
+                sign_in(mark,2)
                 t=wait(lambda t:booted(t,2),'Installed disk second UEFI boot',300)
                 time.sleep(1)
                 assert capture('02-installed-reboot')==dims
+                if a.native_services_qa and not a.password_login_qa: assert 'native power dispatch action=Restart' in read()[mark:]
                 if a.terminal_qa:
                     from terminal_vm_qa import terminal_qa
                     terminal=terminal_qa(qmp,read,wait,capture,out,dims)
                     (out/'terminal-acceptance.json').write_text(json.dumps(terminal,indent=2))
-                qmp('quit')
+                if a.password_login_qa:
+                    time.sleep(2)
+                    from native_power_vm_qa import controller
+                    _,power=controller(qmp,read,wait,dims)
+                    mark=power('Logout')
+                    sign_in(mark,3)
+                    wait(lambda t:'desktop frame ready' in t[mark:],'Authenticated desktop after logout',120)
+                    qmp('quit')
+                elif a.native_services_qa:
+                    time.sleep(2)
+                    lock,power=controller(qmp,read,wait,dims)
+                    mark=power('Logout')
+                    wait(lambda t:'session secure frame screen=Login' in t[mark:] and 'ui=1 clients=0' in t[mark:] and 'VEYRA_NATIVE_SESSION=ready' in t[mark:], 'Passwordless native logout creates a fresh login',120)
+                    # The explicit keyboard focus/activation is not auto-login.
+                    for key in ('tab','ret'):
+                        qmp('send-key',{'keys':[{'type':'qcode','data':key}],'hold-time':80});time.sleep(.4)
+                    wait(lambda t:'session screen Login->Desktop' in t[mark:] and 'desktop frame ready' in t[mark:], 'Explicit native sign-in',90)
+                    lock,power=controller(qmp,read,wait,dims)
+                    mark=power('Shutdown')
+                    proc.wait(timeout=120)
+                    assert proc.returncode==0 and 'native power dispatch action=Shutdown' in read()[mark:]
+                    (out/'native-power-acceptance.json').write_text(json.dumps({'locked_without_clients':True,'cancel_preserved_session':True,'native_reboot':True,'native_shutdown':True,'real_passwordless_logout_and_login':True,'physical_host_actions':False},indent=2))
+                else: qmp('quit')
         finally:
             if proc.poll() is None:
                 proc.terminate()
@@ -121,6 +175,9 @@ if __name__=='__main__':
     p.add_argument('--ovmf-vars',required=True,type=Path)
     p.add_argument('--memory',type=int,default=2200)
     p.add_argument('--terminal-qa',action='store_true')
+    p.add_argument('--native-services-qa',action='store_true')
+    p.add_argument('--first-login',action='store_true',help='Installed passwordless account requires explicit login')
+    p.add_argument('--password-login-qa',action='store_true',help='Installed QA account with synthetic password')
     a=p.parse_args()
     if not 1024<=a.memory<=4096:p.error('memory must be 1024–4096 MiB')
     run(a)

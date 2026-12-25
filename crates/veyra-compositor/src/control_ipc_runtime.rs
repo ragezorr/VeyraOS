@@ -55,6 +55,24 @@ impl State {
             })
     }
 
+    pub(crate) fn display_owner_active(&self,pid:u32)->bool{
+        self.settings_control_pid()==Some(pid)
+            &&self.settings_control_active()
+            &&self.session_screen()==veyra_shell::SessionScreen::Desktop
+            &&self.status_open().is_none()
+            &&self.desktop.as_ref().is_some_and(|d|d.settings_control_interest()==ipc::Interest::Display)
+    }
+    pub(crate) fn take_display_request(&mut self)->Option<(u32,u64,veyra_ui::display_ipc::DisplayRequest)>{
+        self.display_request.take()
+    }
+    pub(crate) fn publish_display(&mut self,display:veyra_ui::display_ipc::DisplayState,ack:Option<(u32,ipc::Ack)>){
+        let ack=ack.filter(|(pid,_)|self.settings_control_pid()==Some(*pid)).map(|(_,a)|a);
+        if self.control_ipc.display!=display||ack.is_some(){
+            self.control_ipc.display=display;
+            if let Some(ack)=ack {self.control_ipc.ack=Some(ack);}
+            self.publish_control_snapshot(true);
+        }
+    }
     pub(crate) fn settings_control_pid(&self) -> Option<u32> {
         self.desktop.as_ref()?.settings_control_pid()
     }
@@ -163,6 +181,7 @@ impl State {
     pub(super) fn service_control_peer(&mut self) {
         let pid = self.settings_control_pid();
         if pid != self.control_peer_pid {
+            self.display_request=None;
             self.control_ipc.radio.prompt = None;
             self.control_ipc.slider = None;
             self.control_pair_answered = None;
@@ -374,6 +393,20 @@ impl State {
                     {
                         self.cancel_slider_active();
                     }
+                }
+                ipc::Command::Display(action)=>{
+                    // The same authenticated Settings peer and exact presented
+                    // generation are required as for real hardware controls.
+                    let current=request.generation==self.control_ipc.generation
+                        && self.desktop.as_ref().and_then(Desktop::settings_control_generation)==Some(request.generation);
+                    let permitted=self.display_owner_active(pid)&&current&&!self.control_ipc.busy&&self.display_request.is_none();
+                    if permitted {
+                        self.display_request=Some((pid,request.sequence,action));
+                    }else{
+                        self.control_ipc.ack=Some(ipc::Ack{sequence:request.sequence,status:ipc::AckStatus::Rejected});
+                        self.publish_control_snapshot(true);
+                    }
+                    if self.control_trace{eprintln!("display ipc request seq={} accepted={permitted}",request.sequence);}
                 }
                 ipc::Command::PairReply(reply) => {
                     // This is a response to the already-pending original

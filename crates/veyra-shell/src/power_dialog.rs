@@ -14,6 +14,7 @@ pub enum PowerDialogButton {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PowerDialogView {
     pub action: SessionAction,
+    pub native: bool,
     pub focused: PowerDialogButton,
     /// Only an explicit keyboard navigation gesture makes focus visible.
     pub show_focus: bool,
@@ -72,6 +73,13 @@ fn copy(action: SessionAction) -> (&'static str, &'static str, &'static str, Ico
         ),
     }
 }
+fn native_copy(action:SessionAction)->(&'static str,&'static str,&'static str,Icon) {match action {
+    SessionAction::Restart=>("Перезагрузить?","Открытые приложения Veyra будут завершены после сохранения. Компьютер перезагрузится.","Перезагрузить",Icon::Power),
+    SessionAction::Shutdown=>("Выключить?","Открытые приложения Veyra будут завершены после сохранения. Компьютер выключится.","Выключить",Icon::Power),
+    SessionAction::Logout=>("Выйти из сеанса?","Открытые приложения Veyra будут завершены. Затем откроется экран входа.","Выйти",Icon::User),
+    SessionAction::Sleep=>("Перейти в сон?","Компьютер перейдёт в спящий режим. После пробуждения откроется экран блокировки.","Сон",Icon::Moon),
+    SessionAction::Lock=>("Заблокировать экран?","Рабочий стол будет скрыт экраном блокировки.","Заблокировать",Icon::Lock),
+}}
 pub fn power_dialog_bounds(layout: &Layout, view: &PowerDialogView) -> Option<Rect> {
     let w = layout.bar().width as i32;
     let h = layout.height as i32;
@@ -324,7 +332,7 @@ pub fn render_power_dialog_with_material(
     let ink = rgb(if dark { 0xf5f1f0 } else { 0x25211f });
     let body_ink = rgb(if dark { 0xe5e0df } else { 0x38312e });
     let accent = 0x087cf7;
-    let (title, body, label, icon) = copy(view.action);
+    let (title, body, label, icon) = if view.native {native_copy(view.action)} else {copy(view.action)};
     // Both choices always use the same typography. On a compact viewport,
     // fit the longer real action once rather than shrinking one button alone.
     let button_width =
@@ -490,6 +498,19 @@ pub fn render_power_dialog_with_material(
 mod tests {
     use super::*;
     #[test]
+    fn native_power_copy_is_explicit_and_fits_compact_dialog() {
+        let fonts=Fonts::load().unwrap();let layout=Layout::new(254,670);
+        for action in [SessionAction::Restart,SessionAction::Shutdown,SessionAction::Sleep,SessionAction::Logout] {
+            let view=PowerDialogView {action,native:true,focused:PowerDialogButton::Cancel,show_focus:false,error:None};
+            let b=power_dialog_bounds(&layout,&view).unwrap();let (title,body,_,_)=native_copy(action);
+            let width=b.width as f32-2.*TEXT_PAD;
+            assert!(fonts.text_width(title,15.,TextWeight::SemiBold)<=width);
+            assert_eq!(lines(body,width,BODY_SIZE,&fonts,8).join(" "),body);
+            assert!(lines(body,width,BODY_SIZE,&fonts,8).len()<=4);
+            assert!(!body.contains("Основная ОС"));
+        }
+    }
+    #[test]
     fn compact_dialog_copy_and_material_preserve_scope_and_real_glass() {
         let fonts = Fonts::load().unwrap();
         let narrow = Layout::new(254, 670);
@@ -502,6 +523,7 @@ mod tests {
         ] {
             let v = PowerDialogView {
                 action,
+                native: false,
                 focused: PowerDialogButton::Cancel,
                 show_focus: false,
                 error: None,
@@ -528,6 +550,7 @@ mod tests {
         let layout = Layout::new(1000, 670);
         let v = PowerDialogView {
             action: SessionAction::Shutdown,
+                native: false,
             focused: PowerDialogButton::Cancel,
             show_focus: false,
             error: None,
@@ -605,6 +628,7 @@ mod tests {
             let layout = Layout::new(width, 670);
             let base = PowerDialogView {
                 action: SessionAction::Restart,
+                native: false,
                 focused: PowerDialogButton::Cancel,
                 show_focus: true,
                 error: None,
@@ -774,6 +798,7 @@ mod tests {
                 ] {
                     let v = PowerDialogView {
                         action,
+                native: false,
                         focused: PowerDialogButton::Cancel,
                         show_focus: false,
                         error,

@@ -71,6 +71,7 @@ struct Job {
     root: PathBuf,
     path: Vec<OsString>,
     observed: Option<Observed>,
+    storage: Option<(crate::storage::Volume, Vec<OsString>)>,
     position: Option<u32>,
     motion: bool,
     info: Option<VideoInfo>,
@@ -118,7 +119,11 @@ impl Worker {
                     let mut buf = [0u8; 64];
                     while cancelled.read(&mut buf).is_ok_and(|n| n > 0) {}
                     drop(m);
-                    let result = if job.path.last().is_some_and(|p| {
+                    let result = if let Some((volume, parts)) = &job.storage {
+                        job.observed.as_ref().map_or(PreviewContent::Unavailable, |(dir, src)| {
+                            load_storage(volume, parts, dir, src)
+                        })
+                    } else if job.path.last().is_some_and(|p| {
                         Path::new(p)
                             .extension()
                             .is_some_and(|s| s.eq_ignore_ascii_case("zip"))
@@ -204,10 +209,19 @@ impl Worker {
             root,
             path,
             observed: observed_source,
+            storage: None,
             position: None,
             motion: false,
             info: None,
             audible: false,
+        });
+    }
+    pub fn request_storage(&self, token: u64, volume: crate::storage::Volume, parts: Vec<OsString>,
+                           directory: Directory, source: Source) {
+        self.submit(Job {
+            token, root: PathBuf::new(), path: vec![source.key().to_os_string()],
+            observed: Some((directory, source)), storage: Some((volume, parts)),
+            position: None, motion: false, info: None, audible: false,
         });
     }
     pub fn request_media(&self, token: u64, directory: Directory, source: Source, position: u32) {
@@ -219,6 +233,7 @@ impl Worker {
             root: PathBuf::new(),
             path,
             observed: Some((directory, source)),
+            storage: None,
             position: Some(position),
             motion: false,
             info: None,
@@ -262,6 +277,7 @@ impl Worker {
             root: PathBuf::new(),
             path,
             observed: Some((directory, source)),
+            storage: None,
             position: Some(position_ms),
             motion,
             info: Some(info),
@@ -524,10 +540,31 @@ fn load(root: &Path, parts: &[OsString]) -> PreviewContent {
     if file.take((max + 1) as u64).read_to_end(&mut data).is_err() {
         return PreviewContent::Unavailable;
     }
+    decode_simple(parts.last().map(OsString::as_os_str), data, image, max)
+}
+
+fn load_storage(
+    volume: &crate::storage::Volume, parts: &[OsString], directory: &Directory, source: &Source,
+) -> PreviewContent {
+    let image = supported_preview_image(source.key());
+    let ext = Path::new(source.key()).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    if !image && !matches!(ext.as_str(), "txt" | "md" | "csv" | "tsv" | "log" | "json" | "toml" | "yaml" | "yml" | "ini" | "rs") {
+        return PreviewContent::Metadata;
+    }
+    // Both before and after the exact source-stamp read, prove the same
+    // unique mount incarnation and checked descendant directory still exists.
+    if volume.pin_regular_file(parts, source.key()).is_err() { return PreviewContent::Unavailable; }
+    let max = if image { IMAGE_CAP } else { TEXT_CAP };
+    let Ok(data) = crate::file_operations::read_thumbnail_bytes(directory, source, max) else {
+        return PreviewContent::Unavailable;
+    };
+    if volume.pin_regular_file(parts, source.key()).is_err() { return PreviewContent::Unavailable; }
+    decode_simple(Some(source.key()), data, image, max)
+}
+
+fn decode_simple(name: Option<&std::ffi::OsStr>, mut data: Vec<u8>, image: bool, max: usize) -> PreviewContent {
     if image {
-        parts
-            .last()
-            .and_then(|name| decode_preview_image(name, &data))
+        name.and_then(|name| decode_preview_image(name, &data))
             .map_or(PreviewContent::Unavailable, PreviewContent::Image)
     } else {
         let truncated = data.len() > max;

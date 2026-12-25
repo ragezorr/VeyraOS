@@ -14,6 +14,7 @@ pub mod installer_art;
 pub mod external_app_icons;
 pub mod file_art;
 pub mod files_menu_ipc;
+pub mod display_ipc;
 pub mod icons;
 pub mod local_app_icons;
 pub use icons::{Icon, draw_icon, draw_icon_stretched};

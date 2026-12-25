@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Launched only by greetd as its dedicated unprivileged system account.
+# The configured login layout is first; Alt+Shift cycles the other ones.
+set -euo pipefail
+[[ $(id -un) == veyra-greeter && -n ${GREETD_SOCK:-} && -n ${XDG_RUNTIME_DIR:-} && -O $XDG_RUNTIME_DIR ]] || exit 1
+mapfile -t cfg </etc/veyra/greeter.conf
+[[ ${#cfg[@]} == 2 && ${cfg[0]} =~ ^[a-z][a-z0-9_-]{0,31}$ && ${cfg[1]} =~ ^(us|ru|ua|pl|de|fr|es|it)(,(us|ru|ua|pl|de|fr|es|it)){0,3}$ ]] || exit 1
+if [[ -r /etc/locale.conf ]]; then
+    IFS= read -r lang </etc/locale.conf || true
+    case "$lang" in LANG=en_US.UTF-8|LANG=ru_RU.UTF-8|LANG=uk_UA.UTF-8) export LANG="${lang#LANG=}";; esac
+fi
+export XKB_DEFAULT_LAYOUT="${cfg[1]}" XKB_DEFAULT_OPTIONS=grp:alt_shift_toggle
+export XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=Veyra
+export LIBSEAT_BACKEND=logind
+# Cage has no launcher, terminal hotkey or desktop applications.
+exec /usr/bin/cage -- /opt/veyra/bin/veyra-greeter

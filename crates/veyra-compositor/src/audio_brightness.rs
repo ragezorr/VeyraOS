@@ -176,6 +176,7 @@ fn current_session(bus: &Bus) -> Option<DisplaySession> {
         path,
     })
 }
+pub(crate) fn active_local_session(bus:&Bus)->bool { current_session(bus).is_some() }
 fn read_brightness_on(bus: Option<&Bus>) -> Option<(Backlight, BrightnessReading)> {
     let panel = find_backlight(Path::new(SYSFS_CLASS), Path::new(SYSFS_DEVICES)).ok()?;
     let token = PanelToken::get(&panel);

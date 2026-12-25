@@ -7,6 +7,7 @@ intel-ucode
 amd-ucode
 mkinitcpio
 mkinitcpio-archiso
+plymouth
 mesa
 vulkan-intel
 vulkan-radeon
@@ -20,8 +21,11 @@ libx11
 libxcb
 xorg-xkbcomp
 seatd
+greetd
+cage
 systemd
 dbus
+dbus-broker-units
 openssl
 networkmanager
 wpa_supplicant
@@ -34,7 +38,9 @@ alsa-utils
 bluez
 bluez-utils
 util-linux
+udisks2
 dosfstools
+efibootmgr
 e2fsprogs
 arch-install-scripts
 python
@@ -51,3 +57,14 @@ zstd
 foot
 foot-terminfo
 ttf-dejavu
+glib2
+shared-mime-info
+mousepad
+ristretto
+zathura
+zathura-pdf-poppler
+file-roller
+mpv
+zip
+unzip
+7zip

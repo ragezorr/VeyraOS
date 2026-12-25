@@ -240,7 +240,18 @@ impl Bus {
     }
 
     pub fn call_message(&self, message: &Message, timeout: Duration) -> io::Result<Message> {
-        let bound = timeout.min(CALL_LIMIT);
+        self.call_with_ceiling(message, timeout, CALL_LIMIT)
+    }
+
+    // Only storage's explicitly initiated background request needs a longer
+    // deadline. The existing networking and power callers keep their old cap.
+    #[allow(dead_code)]
+    pub fn call_storage_message(&self, message: &Message) -> io::Result<Message> {
+        self.call_with_ceiling(message, Duration::from_secs(30), Duration::from_secs(30))
+    }
+
+    fn call_with_ceiling(&self, message: &Message, timeout: Duration, ceiling: Duration) -> io::Result<Message> {
+        let bound = timeout.min(ceiling);
         if bound.is_zero() {
             return Err(io::Error::from(io::ErrorKind::TimedOut));
         }
@@ -371,6 +382,11 @@ impl Message {
     pub fn append_u32(&mut self, value: u32) -> io::Result<()> {
         self.append_num(b'u', value)
     }
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub fn append_u64(&mut self, value: u64) -> io::Result<()> {
+        self.append_num(b't', value)
+    }
     pub fn append_bytes(&mut self, value: &[u8]) -> io::Result<()> {
         // SAFETY: data lives through the copy; array of bytes is trivial type.
         checked(unsafe {
@@ -449,6 +465,10 @@ impl Message {
     }
     pub fn read_u32(&mut self) -> io::Result<u32> {
         self.read_num(b'u')
+    }
+    #[allow(dead_code)]
+    pub fn read_u64(&mut self) -> io::Result<u64> {
+        self.read_num(b't')
     }
     pub fn read_i32(&mut self) -> io::Result<i32> {
         self.read_num(b'i')

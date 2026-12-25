@@ -6,6 +6,12 @@ umask 077
 [[ $EUID != 0 && -t 0 && -d "${XDG_RUNTIME_DIR:?}" && -O "$XDG_RUNTIME_DIR" ]] || exit 1
 for _ in {1..100}; do [[ -S /run/seatd.sock ]] && break; sleep .1; done
 [[ -S /run/seatd.sock ]] || exit 1
+if [[ -r /etc/locale.conf ]]; then
+    IFS= read -r lang </etc/locale.conf || true
+    case "$lang" in LANG=en_US.UTF-8|LANG=ru_RU.UTF-8|LANG=uk_UA.UTF-8) export LANG="${lang#LANG=}";; esac
+fi
+source /opt/veyra/veyra-desktop-services
+veyra_start_desktop_services
 cd /opt/veyra/colloid-core
 sha256sum --check --quiet SHA256SUMS
 pack=$(mktemp -d "$XDG_RUNTIME_DIR/colloid.XXXXXX")
@@ -14,7 +20,19 @@ find "$pack" -type d -exec chmod 700 {} +
 find "$pack" -type f -exec chmod 600 {} +
 echo VEYRA_INSTALLED_ARTWORK=colloid-core-verified
 cd "$HOME"
-exec env -u DISPLAY -u WAYLAND_DISPLAY -u WAYLAND_SOCKET \
+# A password-protected session reaches here only after greetd/PAM.
+# An explicitly passwordless installed local account gets the same branded
+# login button at every boot; it is presentation, not password security.
+args=(--native-desktop)
+if [[ -f /etc/veyra/installed && "$(cat /etc/veyra/native-session)" == "passwordless:$(id -un)" ]]; then
+    args=(--native-desktop --login-screen)
+fi
+return_login=/run/veyra-native-return/login
+if [[ -f "$return_login" && ! -L "$return_login" && -O "$return_login" ]]; then
+    rm -- "$return_login"
+    args=(--native-desktop --login-screen)
+fi
+exec env -u DISPLAY -u WAYLAND_DISPLAY -u WAYLAND_SOCKET -u GREETD_SOCK \
     LIBSEAT_BACKEND=seatd VEYRA_COLLOID_ICON_THEME="$pack" \
-    VEYRA_EXPERIMENTAL_DRM=1 VEYRA_NATIVE_TRACE=1 VEYRA_DESKTOP_TRACE=1 \
-    VEYRA_SYSTEM_CONTROLS=readonly /opt/veyra/bin/veyra-compositor --native-desktop
+    VEYRA_EXPERIMENTAL_DRM=1 VEYRA_NATIVE_TRACE=1 VEYRA_DESKTOP_TRACE=1 VEYRA_SESSION_RENDER_TRACE=1 \
+    VEYRA_SYSTEM_CONTROLS=all-live /opt/veyra/bin/veyra-compositor "${args[@]}"

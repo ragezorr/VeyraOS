@@ -1,6 +1,9 @@
 //! Native visual port of the V41 left top-bar menus. The caller owns all
 //! commands and the optical backdrop; this module carries no menu actions.
 use crate::{ControlGlassTile, Layer, Layout, Rect, filled, outlined, path, rgba, svg_rect};
+use crate::status_popup_surface::{DARK_MENU_COAT,DARK_MENU_OPACITY,DARK_MENU_PRIMARY,
+    DARK_MENU_SECONDARY,DARK_MENU_DISABLED,DARK_MENU_RULE,DARK_MENU_RULE_ALPHA,DARK_MENU_EDGE,DARK_MENU_EDGE_ALPHA};
+
 use tiny_skia::Transform;
 use veyra_ui::{Fonts, Painter, Pixmap, rgb};
 
@@ -442,7 +445,7 @@ fn panel_chrome(pix: &mut Pixmap, p: ControlGlassTile, scale: u32, dark: bool, a
     let (w, h) = (p.width, p.height);
     let r = p.radius.min(w * 0.5).min(h * 0.5);
     let (fill, fill_a) = if dark {
-        (0x10151a, 0.035)
+        (DARK_MENU_COAT, f32::from(DARK_MENU_OPACITY)/255.)
     } else {
         (0xf8f9fb, 0.79)
     };
@@ -458,14 +461,14 @@ fn panel_chrome(pix: &mut Pixmap, p: ControlGlassTile, scale: u32, dark: bool, a
                 over(
                     px,
                     0x000000,
-                    (1. - outer) * 0.22 * blurred_edge(sdf(5.), 7.5),
+                    (1. - outer) * 0.17 * blurred_edge(sdf(5.), 7.5),
                 );
                 // Keep the exterior keyline thin and much quieter than
                 // the authored V41 border; the soft cast shadow is unchanged.
                 let exterior = if adaptive_rim {
                     0.11 * (coverage(d - 0.5) - outer).max(0.)
                 } else {
-                    (1. - outer) * 0.24 * coverage(d - 1.)
+                    (1. - outer) * 0.18 * coverage(d - 1.)
                 };
                 over(px, 0x0c1116, exterior);
             } else {
@@ -492,25 +495,14 @@ fn panel_chrome(pix: &mut Pixmap, p: ControlGlassTile, scale: u32, dark: bool, a
             let padding_shifted = coverage(sdf(1.) + 1.);
             over(px, 0xffffff, 0.58 * (padding - padding_shifted).max(0.));
         }
-        // The successful GLES pass supplies the dark inner rim in display
-        // colours; do not stack the old static rim over that result.
-        if dark && adaptive_rim {
-            continue;
-        }
-        // CSS joins the four dark edge colors along diagonal corner bisectors.
+        // The old adaptive rim is underneath the dense graphite coat.
+        // A small neutral contact edge remains visible, weaker on the
+        // already-lit path, with no colored V41 seam on warm wallpapers.
         let mut rim = (0x363942, 0.24);
         if dark {
-            let edges = [
-                (y, 0xc6eae2, 0.19),
-                (w - x, 0xd1e9e5, 0.12),
-                (h - y, 0xdee2e0, 0.14),
-                (x, 0xd3e8e5, 0.13),
-            ];
-            let (_, ink, a) = edges
-                .into_iter()
-                .min_by(|a, b| a.0.total_cmp(&b.0))
-                .unwrap();
-            rim = (ink, a);
+            let direction=if y.min(h-y)<x.min(w-x){1.0}else{0.72};
+            let a=f32::from(DARK_MENU_EDGE_ALPHA)/255.*direction;
+            rim=(DARK_MENU_EDGE,if adaptive_rim{a*0.68}else{a});
         }
         over(px, rim.0, rim.1 * (outer - coverage(d + 1.)).max(0.));
     }
@@ -650,7 +642,7 @@ pub fn render_app_menu(
         } = entry
         else {
             // V41 uses a 1px horizontal rule with 4px vertical/5px inline margins.
-            let (ink, opacity) = if dark { (0xebeff9, 43) } else { (0x43454c, 46) };
+            let (ink, opacity) = if dark { (DARK_MENU_RULE, DARK_MENU_RULE_ALPHA) } else { (0x43454c, 46) };
             if rw > 10. {
                 filled(
                     pix,
@@ -713,18 +705,20 @@ pub fn render_app_menu(
         }
     }
     let (label_ink, secondary_ink) = if dark {
-        (0xf8f8fa, 0xe9ebef)
+        (DARK_MENU_PRIMARY, DARK_MENU_SECONDARY)
     } else {
         (0x202227, 0x5d6169)
     };
-    apply_menu_ink(pix, labels.finish(), label_ink, dark, scale as usize);
-    apply_menu_ink(pix, shortcuts.finish(), secondary_ink, dark, scale as usize);
-    apply_menu_ink(pix, selection.finish(), 0xffffff, dark, scale as usize);
+    // High-contrast graphite removes the need for the legacy doubled
+    // text shadow. Keep original glyph positions, sizes and masks.
+    apply_menu_ink(pix, labels.finish(), label_ink, false, scale as usize);
+    apply_menu_ink(pix, shortcuts.finish(), secondary_ink, false, scale as usize);
+    apply_menu_ink(pix, selection.finish(), 0xffffff, false, scale as usize);
     if let Some(disabled) = disabled {
         apply_menu_ink(
             pix,
             disabled.finish(),
-            if dark { 0xa0a2a9 } else { 0x888a91 },
+            if dark { DARK_MENU_DISABLED } else { 0x888a91 },
             false,
             scale as usize,
         );
@@ -741,6 +735,8 @@ pub fn render_app_menu(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileContextMenuItem {
     Open,
+    RevealInFolder,
+    OpenWith,
     Preview,
     Properties,
     IconView,
@@ -753,11 +749,17 @@ pub enum FileContextMenuItem {
     Move,
     Trash,
     Restore,
+    EmptyTrash,
+    RecursiveSearch,
+    Tags,
+    TagColor(u8),
+    Favorite,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileContextMenuKind {
     File,
+    Collection,
     Folder,
     Trash,
     TrashBlankGrid,
@@ -777,18 +779,25 @@ impl FileContextMenuKind {
                 (Item::Properties, "Свойства", 80),
                 (Item::Copy, "Копировать", 102),
                 (Item::Trash, "В корзину", 124),
+                (Item::Tags, "Теги…", 179),
+                (Item::OpenWith, "Открыть с помощью…", 201),
             ],
             Self::Folder => &[
                 (Item::Open, "Открыть", 5),
                 (Item::Rename, "Переименовать", 36),
                 (Item::Properties, "Свойства", 58),
                 (Item::Copy, "Копировать", 80),
+                (Item::Trash, "В корзину", 102),
+                (Item::Tags, "Теги…", 157),
+                (Item::Favorite, "Избранное…", 179),
             ],
+            Self::Collection => &[(Item::Open,"Открыть",5),(Item::Preview,"Быстрый просмотр",27),(Item::RevealInFolder,"Показать в папке",58)],
             Self::Trash => &[(Item::Restore, "Возвратить", 5)],
             Self::TrashBlankGrid | Self::TrashBlankList => &[
                 (Item::IconView, "Значками", 5),
                 (Item::ListView, "Списком", 27),
                 (Item::FolderSearch, "Поиск в папке", 58),
+                (Item::EmptyTrash, "Очистить корзину…", 89),
             ],
             Self::BlankGrid | Self::BlankList => &[
                 (Item::NewFolder, "Новая папка", 5),
@@ -797,11 +806,13 @@ impl FileContextMenuKind {
                 (Item::FolderSearch, "Поиск в папке", 89),
                 (Item::Paste, "Вставить", 111),
                 (Item::Move, "Переместить сюда", 133),
+                (Item::RecursiveSearch, "Расширенный поиск", 164),
             ],
         }
     }
 
     pub fn item_index(self, item: FileContextMenuItem) -> Option<usize> {
+        let item=if matches!(item,FileContextMenuItem::TagColor(_)){FileContextMenuItem::Tags}else{item};
         self.rows()
             .iter()
             .position(|&(candidate, _, _)| candidate == item)
@@ -822,21 +833,23 @@ impl FileContextMenuKind {
 
     const fn separators(self) -> &'static [u32] {
         match self {
-            Self::File => &[53],
-            Self::Folder => &[31],
+            Self::File => &[53, 150],
+            Self::Folder => &[31, 128],
             Self::Trash => &[],
-            Self::TrashBlankGrid | Self::TrashBlankList => &[53],
-            Self::BlankGrid | Self::BlankList => &[31, 84],
+            Self::Collection => &[53],
+            Self::TrashBlankGrid | Self::TrashBlankList => &[53, 84],
+            Self::BlankGrid | Self::BlankList => &[31, 84, 159],
         }
     }
 
     const fn height(self) -> u32 {
         match self {
-            Self::File => 151,
-            Self::Folder => 107,
+            Self::File => 228,
+            Self::Folder => 206,
             Self::Trash => 32,
-            Self::TrashBlankGrid | Self::TrashBlankList => 85,
-            Self::BlankGrid | Self::BlankList => 160,
+            Self::Collection => 85,
+            Self::TrashBlankGrid | Self::TrashBlankList => 116,
+            Self::BlankGrid | Self::BlankList => 191,
         }
     }
 }
@@ -919,12 +932,25 @@ pub fn files_context_menu_patch(
     })
 }
 
-fn context_row(b: Rect, offset: u32) -> Option<Rect> {
-    (b.height >= offset + CONTEXT_ROW_HEIGHT + INSET && b.width > 2 * INSET).then(|| Rect {
+const CONTEXT_TAG_PALETTE:[(u32,&str);7]=[
+    (0xff5852,"Красный"),(0xff9b3a,"Оранжевый"),(0xf5cb30,"Жёлтый"),(0x4fc25d,"Зелёный"),
+    (0x4c9bf4,"Синий"),(0xb172e0,"Фиолетовый"),(0x95969e,"Серый"),
+];
+fn context_vscale(b:Rect,kind:FileContextMenuKind)->f32{(b.height as f32/kind.height() as f32).min(1.)}
+fn tag_cells(b:Rect,kind:FileContextMenuKind)->Option<[Rect;7]>{
+    let offset=match kind{FileContextMenuKind::File=>155,FileContextMenuKind::Folder=>133,_=>return None};
+    if b.width<168||b.height<80{return None;}
+    let v=context_vscale(b,kind);
+    let left=b.x+(b.width as i32-7*23)/2;
+    Some(std::array::from_fn(|i|Rect{x:left+i as i32*23,y:b.y+(offset as f32*v).round() as i32,width:23,height:(24.*v).floor() as u32}))
+}
+fn context_row(b: Rect,kind:FileContextMenuKind, offset: u32) -> Option<Rect> {
+    let v=context_vscale(b,kind);let offset=(offset as f32*v).round() as u32;let row_h=(CONTEXT_ROW_HEIGHT as f32*v).floor() as u32;
+    (b.height >= offset + row_h + 2 && b.width > 2 * INSET).then(|| Rect {
         x: b.x + INSET as i32,
         y: b.y + offset as i32,
         width: b.width - 2 * INSET,
-        height: CONTEXT_ROW_HEIGHT,
+        height: row_h,
     })
 }
 
@@ -976,6 +1002,12 @@ pub struct FileContextMenuRights {
     pub trash_enabled: bool,
     pub multi_selection: bool,
     pub batch_copy: bool,
+    pub batch_rename_enabled: bool,
+    pub recursive_search_enabled: bool,
+    pub empty_trash_enabled: bool,
+    pub tags_enabled: bool,
+    pub open_with_enabled:bool,
+    pub favorite_enabled: bool,
 }
 
 fn context_item_enabled(
@@ -984,6 +1016,25 @@ fn context_item_enabled(
     rights: FileContextMenuRights,
 ) -> bool {
     let clipboard_command = clipboard_item(item);
+    // All scoped/action-specific rights must be identical for hit testing and
+    // drawing. Renderer never infers availability from a decorative row.
+    use FileContextMenuItem as Item;
+    use FileContextMenuKind as Kind;
+    if kind==Kind::Collection{return !rights.multi_selection&&matches!(item,Item::Open|Item::Preview|Item::RevealInFolder);}
+    match item {
+        Item::OpenWith=>return rights.open_with_enabled&&!rights.multi_selection&&kind==Kind::File,
+        Item::EmptyTrash => return rights.empty_trash_enabled
+            && matches!(kind, Kind::TrashBlankGrid | Kind::TrashBlankList),
+        Item::RecursiveSearch => return rights.recursive_search_enabled
+            && matches!(kind, Kind::BlankGrid | Kind::BlankList),
+        Item::Tags | Item::TagColor(0..=6) => return rights.tags_enabled
+            && matches!(kind, Kind::File | Kind::Folder),
+        Item::Favorite => return rights.favorite_enabled && !rights.multi_selection
+            && kind == Kind::Folder,
+        Item::Rename if rights.multi_selection => return rights.batch_rename_enabled
+            && matches!(kind, Kind::File | Kind::Folder),
+        _ => {}
+    }
     if rights.multi_selection
         && rights.trash_enabled
         && matches!(
@@ -1060,6 +1111,11 @@ pub fn files_context_menu_hit_with_clipboard_kind(
             trash_enabled: !multi_selection,
             multi_selection,
             batch_copy: false,
+            batch_rename_enabled: false,
+            recursive_search_enabled: true,
+            empty_trash_enabled: true,
+            tags_enabled: true,open_with_enabled:true,
+            favorite_enabled: true,
         },
     )
 }
@@ -1072,9 +1128,14 @@ pub fn files_context_menu_hit_with_rights(
     rights: FileContextMenuRights,
 ) -> Option<FileContextMenuItem> {
     let b = files_context_menu_bounds(layout, kind, anchor.0, anchor.1)?;
+    if context_item_enabled(kind,FileContextMenuItem::Tags,rights)
+        && let Some(cells)=tag_cells(b,kind)
+        && let Some(i)=cells.iter().position(|r|r.contains(point.0,point.1)){
+        return Some(FileContextMenuItem::TagColor(i as u8));
+    }
     kind.rows().iter().find_map(|&(item, _, offset)| {
         (context_item_enabled(kind, item, rights)
-            && context_row(b, offset)?.contains(point.0, point.1))
+            && context_row(b,kind,offset)?.contains(point.0, point.1))
         .then_some(item)
     })
 }
@@ -1185,6 +1246,7 @@ pub fn render_file_context_menu(
         fonts,
         FileContextMenuKind::File,
         FileContextMenuPaint {
+            tag_mask:0,tag_mixed_mask:0,
             hovered,
             live_backdrop,
             trash_enabled: true,
@@ -1192,6 +1254,11 @@ pub fn render_file_context_menu(
             move_enabled: true,
             multi_selection: false,
             batch_copy: false,
+            batch_rename_enabled: false,
+            recursive_search_enabled: true,
+            empty_trash_enabled: true,
+            tags_enabled: true,open_with_enabled:true,
+            favorite_enabled: true,
         },
     )
 }
@@ -1204,7 +1271,15 @@ pub struct FileContextMenuPaint {
     pub move_enabled: bool,
     pub multi_selection: bool,
     pub batch_copy: bool,
+    pub batch_rename_enabled: bool,
+    pub recursive_search_enabled: bool,
+    pub empty_trash_enabled: bool,
+    pub tags_enabled: bool,
+    pub open_with_enabled:bool,
+    pub favorite_enabled: bool,
     pub trash_enabled: bool,
+    pub tag_mask:u8,
+    pub tag_mixed_mask:u8,
 }
 
 pub fn render_files_context_menu(
@@ -1240,6 +1315,12 @@ pub fn render_files_context_menu(
                 trash_enabled: paint.trash_enabled,
                 multi_selection: paint.multi_selection,
                 batch_copy: paint.batch_copy,
+                batch_rename_enabled: paint.batch_rename_enabled,
+                recursive_search_enabled: paint.recursive_search_enabled,
+                empty_trash_enabled: paint.empty_trash_enabled,
+                tags_enabled: paint.tags_enabled,
+                open_with_enabled:paint.open_with_enabled,
+                favorite_enabled: paint.favorite_enabled,
             },
         )
     };
@@ -1257,7 +1338,7 @@ pub fn render_files_context_menu(
             pix,
             &svg_rect(
                 patch.x + 11.,
-                patch.y + separator as f32,
+                patch.y + separator as f32*context_vscale(bounds,kind),
                 patch.width - 22.,
                 1.,
                 0.,
@@ -1266,8 +1347,32 @@ pub fn render_files_context_menu(
             tf,
         );
     }
+    if let Some(cells)=tag_cells(bounds,kind){
+        let available=enabled(FileContextMenuItem::Tags);
+        for (i,cell) in cells.iter().enumerate(){
+            let cx=(cell.x-x) as f32+cell.width as f32/2.;
+            let cy=(cell.y-y) as f32+cell.height as f32/2.;
+            let active=paint.tag_mask&(1<<i)!=0;
+            let mixed=paint.tag_mixed_mask&(1<<i)!=0;
+            let hover=available&&paint.hovered==Some(FileContextMenuItem::TagColor(i as u8));
+            if active||mixed||hover {
+                filled(pix,&svg_rect(cx-10.,cy-10.,20.,20.,10.)?,rgba(
+                    if active||mixed {CONTEXT_TAG_PALETTE[i].0}else if dark{0xd0d3da}else{0x6b7380},if available{255}else{90}),tf);
+                filled(pix,&svg_rect(cx-8.5,cy-8.5,17.,17.,8.5)?,rgba(if dark{0x30343c}else{0xf2f4f7},255),tf);
+            }
+            filled(pix,&svg_rect(cx-7.,cy-7.,14.,14.,7.)?,rgba(CONTEXT_TAG_PALETTE[i].0,if available{255}else{90}),tf);
+            if mixed{filled(pix,&svg_rect(cx-4.,cy-1.,8.,2.,1.)?,rgba(0xffffff,255),tf);}
+        }
+    }
     for &(item, label, offset) in kind.rows() {
-        let Some(r) = context_row(bounds, offset) else {
+        let label = if item==FileContextMenuItem::Tags {
+            if let Some(FileContextMenuItem::TagColor(i))=paint.hovered{
+                CONTEXT_TAG_PALETTE.get(i as usize).map_or(label,|v|v.1)
+            }else{label}
+        }else if item == FileContextMenuItem::Rename && paint.multi_selection {
+            "Переименовать…"
+        } else { label };
+        let Some(r) = context_row(bounds,kind,offset) else {
             continue;
         };
         let rx = (r.x - x) as f32;
@@ -1747,7 +1852,7 @@ mod tests {
             let b = files_context_menu_bounds(&layout, kind, anchor.0, anchor.1).unwrap();
             for &(item, _, offset) in kind.rows() {
                 let p = (220., f64::from(b.y) + f64::from(offset) + 11.);
-                let disabled = matches!(kind, Kind::File | Kind::Folder)
+                let disabled = (matches!(kind, Kind::File | Kind::Folder) && item!=Item::Tags)
                     || matches!(item, Item::Paste | Item::Move);
                 assert_eq!(
                     files_context_menu_hit_with_selection(&layout, kind, anchor, p, true, true),
@@ -1774,6 +1879,7 @@ mod tests {
                             &fonts,
                             kind,
                             FileContextMenuPaint {
+            tag_mask:0,tag_mixed_mask:0,
                                 hovered,
                                 live_backdrop: true,
                                 trash_enabled: true,
@@ -1781,6 +1887,11 @@ mod tests {
                                 move_enabled: true,
                                 multi_selection,
                                 batch_copy: false,
+                                batch_rename_enabled: false,
+                                recursive_search_enabled: true,
+                                empty_trash_enabled: true,
+                                tags_enabled: true,open_with_enabled:true,
+                                favorite_enabled: true,
                             },
                         )
                         .unwrap()
@@ -1862,6 +1973,7 @@ mod tests {
                             &fonts,
                             kind,
                             FileContextMenuPaint {
+            tag_mask:0,tag_mixed_mask:0,
                                 hovered,
                                 live_backdrop: true,
                                 trash_enabled: true,
@@ -1869,6 +1981,11 @@ mod tests {
                                 move_enabled: clipboard_enabled,
                                 multi_selection: false,
                                 batch_copy: false,
+                                batch_rename_enabled: false,
+                                recursive_search_enabled: true,
+                                empty_trash_enabled: true,
+                                tags_enabled: true,open_with_enabled:true,
+                                favorite_enabled: true,
                             },
                         )
                         .unwrap()
@@ -1928,12 +2045,17 @@ mod tests {
             trash_enabled: true,
             multi_selection: false,
             batch_copy: false,
+            batch_rename_enabled: false,
+            recursive_search_enabled: true,
+            empty_trash_enabled: true,
+            tags_enabled: true,open_with_enabled:true,
+            favorite_enabled: true,
         };
         let hit = |kind, offset, rights| {
             files_context_menu_hit_with_rights(&layout, kind, anchor, (300., 130. + offset), rights)
         };
         for kind in [Kind::TrashBlankGrid, Kind::TrashBlankList] {
-            assert_eq!(kind.height(), 85);
+            assert_eq!(kind.height(), 116);
             assert_eq!(hit(kind, 16., single), Some(Item::IconView));
             assert_eq!(hit(kind, 38., single), Some(Item::ListView));
             assert_eq!(hit(kind, 53., single), None);
@@ -1944,7 +2066,7 @@ mod tests {
         assert_eq!(Kind::Trash.rows().len(), 1);
         assert_eq!(hit(Kind::Trash, 16., single), Some(Item::Restore));
         assert_eq!(hit(Kind::File, 135., single), Some(Item::Trash));
-        assert_eq!(hit(Kind::Folder, 135., single), None);
+        assert_eq!(hit(Kind::Folder, 113., single), Some(Item::Trash));
         assert_eq!(
             hit(
                 Kind::File,
@@ -1981,15 +2103,98 @@ mod tests {
     }
 
     #[test]
+    fn tag_palette_seven_independent_hits_and_disabled_rights(){
+        let layout=Layout::new(380,230);
+        let anchor=(378.,228.);
+        let rights=FileContextMenuRights{clipboard_enabled:true,move_enabled:true,trash_enabled:true,
+            multi_selection:false,batch_copy:false,batch_rename_enabled:false,recursive_search_enabled:true,
+            empty_trash_enabled:true,tags_enabled:true,open_with_enabled:true,favorite_enabled:true};
+        for kind in [FileContextMenuKind::File,FileContextMenuKind::Folder]{
+            let b=files_context_menu_bounds(&layout,kind,anchor.0,anchor.1).unwrap();
+            for (i,r) in tag_cells(b,kind).unwrap().iter().enumerate(){
+                let point=(f64::from(r.x)+11.,f64::from(r.y)+12.);
+                assert_eq!(files_context_menu_hit_with_rights(&layout,kind,anchor,point,rights),Some(FileContextMenuItem::TagColor(i as u8)));
+                assert_eq!(files_context_menu_hit_with_rights(&layout,kind,anchor,point,FileContextMenuRights{tags_enabled:false,open_with_enabled:false,..rights}),None);
+                assert_eq!(files_context_menu_hit_with_rights(&layout,kind,anchor,point,FileContextMenuRights{multi_selection:true,..rights}),Some(FileContextMenuItem::TagColor(i as u8)));
+            }
+        }
+    }
+    #[test]
+    fn scoped_context_actions_fit_minimum_client_and_mute_disabled_hover() {
+        use FileContextMenuItem as Item;
+        use FileContextMenuKind as Kind;
+        let layout = Layout::new(380, 230);
+        let anchor = (378., 228.);
+        let rights = FileContextMenuRights {
+            clipboard_enabled: true, move_enabled: true, trash_enabled: true,
+            multi_selection: false, batch_copy: false, batch_rename_enabled: false,
+            recursive_search_enabled: true, empty_trash_enabled: true,
+            tags_enabled: true,open_with_enabled:true, favorite_enabled: true,
+        };
+        let cases = [
+            (Kind::Folder, Item::Trash, 113., FileContextMenuRights{trash_enabled:false,..rights}),
+            (Kind::TrashBlankGrid, Item::EmptyTrash, 100., FileContextMenuRights{empty_trash_enabled:false,..rights}),
+            (Kind::TrashBlankList, Item::EmptyTrash, 100., FileContextMenuRights{empty_trash_enabled:false,..rights}),
+            (Kind::BlankGrid, Item::RecursiveSearch, 175., FileContextMenuRights{recursive_search_enabled:false,..rights}),
+            (Kind::BlankList, Item::RecursiveSearch, 175., FileContextMenuRights{recursive_search_enabled:false,..rights}),
+            (Kind::File, Item::OpenWith, 212., FileContextMenuRights{open_with_enabled:false,..rights}),
+            (Kind::File, Item::Tags, 190., FileContextMenuRights{tags_enabled:false,open_with_enabled:false,..rights}),
+            (Kind::Folder, Item::Tags, 168., FileContextMenuRights{tags_enabled:false,open_with_enabled:false,..rights}),
+            (Kind::Folder, Item::Favorite, 190., FileContextMenuRights{favorite_enabled:false,..rights}),
+        ];
+        let Ok(fonts) = Fonts::load() else { return };
+        let p = Painter::new(1, 1, 1, &fonts).unwrap();
+        for (kind, item, offset, denied) in cases {
+            let b=files_context_menu_bounds(&layout,kind,anchor.0,anchor.1).unwrap();
+            assert_eq!(b.x+b.width as i32,373);
+            assert_eq!(b.y+b.height as i32,223);
+            let point=(b.x as f64+20.,b.y as f64+offset*f64::from(context_vscale(b,kind)));
+            assert_eq!(files_context_menu_hit_with_rights(&layout,kind,anchor,point,rights),Some(item));
+            assert_eq!(files_context_menu_hit_with_rights(&layout,kind,anchor,point,denied),None);
+            let label=kind.rows().iter().find(|row|row.0==item).unwrap().1;
+            assert!(p.measure(label,13.,false) < (CONTEXT_WIDTH-2*INSET-16) as f32, "{label}");
+            for dark in [false,true] {
+                for scale in [1,2] {
+                    let draw=|rights:FileContextMenuRights,hovered|render_files_context_menu(
+                        &layout,anchor,scale,dark,&fonts,kind,FileContextMenuPaint {
+            tag_mask:0,tag_mixed_mask:0,
+                            hovered, live_backdrop:true, clipboard_enabled:rights.clipboard_enabled,
+                            move_enabled:rights.move_enabled, trash_enabled:rights.trash_enabled,
+                            multi_selection:rights.multi_selection,batch_copy:rights.batch_copy,
+                            batch_rename_enabled:rights.batch_rename_enabled,
+                            recursive_search_enabled:rights.recursive_search_enabled,
+                            empty_trash_enabled:rights.empty_trash_enabled,tags_enabled:rights.tags_enabled,open_with_enabled:rights.open_with_enabled,
+                            favorite_enabled:rights.favorite_enabled,
+                        }
+                    ).unwrap().pixmap;
+                    assert_eq!(draw(denied,None).data(),draw(denied,Some(item)).data());
+                    assert_ne!(draw(rights,None).data(),draw(rights,Some(item)).data());
+                }
+            }
+        }
+        for (kind,offset) in [(Kind::File,69.),(Kind::Folder,47.)] {
+            let b=files_context_menu_bounds(&layout,kind,anchor.0,anchor.1).unwrap();
+            let point=(b.x as f64+20.,b.y as f64+offset*f64::from(context_vscale(b,kind)));
+            let multi=FileContextMenuRights{multi_selection:true,..rights};
+            assert_eq!(files_context_menu_hit_with_rights(&layout,kind,anchor,point,multi),None);
+            assert_eq!(files_context_menu_hit_with_rights(&layout,kind,anchor,point,
+                FileContextMenuRights{batch_rename_enabled:true,..multi}),Some(Item::Rename));
+            assert!(context_item_enabled(kind,Item::Tags,multi));
+            assert!(!context_item_enabled(kind,Item::Favorite,multi));
+            if kind==Kind::Folder {assert!(!context_item_enabled(kind,Item::Trash,multi));}
+        }
+    }
+
+    #[test]
     fn regular_file_context_anchors_clamps_and_excludes_separator() {
         let layout = Layout::new(720, 480);
         let p = file_context_menu_patch(&layout, 182.3, 160.6).unwrap();
         assert_eq!(
             (p.x, p.y, p.width, p.height, p.radius),
-            (182., 161., 184., 151., 11.)
+            (182., 161., 184., 228., 11.)
         );
         let b = file_context_menu_bounds(&layout, 715., 475.).unwrap();
-        assert_eq!((b.x, b.y), (529, 322));
+        assert_eq!((b.x, b.y), (529, 245));
         assert!(file_context_menu_bounds(&layout, f64::NAN, 180.).is_none());
         let hit = |y| file_context_menu_hit(&layout, 182.3, 160.6, 208., y);
         assert_eq!(hit(168.), Some(FileContextMenuItem::Open));
@@ -2009,9 +2214,9 @@ mod tests {
         let layout = Layout::new(390, 310);
         let anchor = (375., 270.);
         for (kind, height) in [
-            (Kind::Folder, 107),
-            (Kind::BlankGrid, 160),
-            (Kind::BlankList, 160),
+            (Kind::Folder, 206),
+            (Kind::BlankGrid, 191),
+            (Kind::BlankList, 191),
         ] {
             let b = files_context_menu_bounds(&layout, kind, anchor.0, anchor.1).unwrap();
             assert_eq!(
@@ -2059,6 +2264,7 @@ mod tests {
                         &fonts,
                         kind,
                         FileContextMenuPaint {
+            tag_mask:0,tag_mixed_mask:0,
                             hovered: None,
                             live_backdrop: true,
                             trash_enabled: true,
@@ -2066,6 +2272,11 @@ mod tests {
                             move_enabled: true,
                             multi_selection: false,
                             batch_copy: false,
+                            batch_rename_enabled: false,
+                            recursive_search_enabled: true,
+                            empty_trash_enabled: true,
+                            tags_enabled: true,open_with_enabled:true,
+                            favorite_enabled: true,
                         },
                     )
                     .unwrap()

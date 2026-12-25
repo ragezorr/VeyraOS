@@ -130,11 +130,11 @@ def exercise(stage, theme, output):
                 return box
 
             def open_folder(point, depth):
-                x, y, _, _ = open_context(point, "folder", 107)
+                x, y, _, _ = open_context(point, "folder", 206)
                 event(lambda: pointer.click(x+48, y+16), TRACE + "action=folder-open", f"nav depth={depth}")
 
             def open_blank():
-                return open_context(BLANK, "blank-grid", 160)
+                return open_context(BLANK, "blank-grid", 191)
 
             def close_context():
                 event(lambda: pointer.key("Escape"), TRACE + "open=false")
@@ -175,7 +175,7 @@ def exercise(stage, theme, output):
             # Folder context Copy uses the same snapshot as the keyboard path.
             event(lambda: pointer.click(*FOLDER), SELECTION + "1")
             capture("folder-source-base")
-            box = open_context(FOLDER, "folder", 107)
+            box = open_context(FOLDER, "folder", 206)
             x, y, right, _ = box
             idle = capture("folder-copy-idle")
             event(lambda: pointer.move(x+50, y+COPY_Y), TRACE + "hover=3")
@@ -273,7 +273,7 @@ def exercise(stage, theme, output):
                 pointer.hold_key("Control_L", 0)
             quiet(lambda: chord(pointer, "c"), CLIP + "copied", MUT + "pending")
             quiet(lambda: chord(pointer, "v"), MUT + "pending", MUT + "copied")
-            box = open_context(FOLDER, "folder", 107)
+            box = open_context(FOLDER, "folder", 206)
             muted = capture()
             assert_muted_hover(box, COPY_Y, muted, "folder-copy-group-muted")
             quiet(lambda: pointer.click(box[0]+48, box[1]+COPY_Y), TRACE + "action=copy",

@@ -15,7 +15,22 @@ pub use drop_mutation::{DropDestination, DropFavorite, DropRequest};
 mod folder_copy;
 #[path = "trash.rs"]
 mod trash;
-pub use trash::{TrashEntry, TrashListing};
+pub use trash::{EmptyTrashReport, TrashEntry, TrashListing};
+
+#[path = "volume_transfer.rs"]
+pub(super) mod volume_transfer;
+#[path = "recursive_search.rs"]
+pub(super) mod recursive_search;
+#[path = "file_info.rs"]
+pub(super) mod file_info;
+#[path = "batch_rename.rs"]
+pub(super) mod batch_rename;
+#[path = "favorites.rs"]
+pub(super) mod favorites;
+#[path = "tags.rs"]
+pub(super) mod tags;
+#[path = "smart_folders.rs"]
+pub(super) mod smart_folders;
 
 use std::{
     collections::HashSet,
@@ -102,6 +117,11 @@ impl Directory {
         let fd = open_directory(&root, &parts)?;
         let meta = fd.metadata().map_err(|err| status(&err))?;
         Self::observed(root, parts, &meta)
+    }
+
+    /// A read/watch-only descriptor pinned to the directory seen by Files.
+    pub(super) fn watch_pin(&self) -> Result<File, Outcome> {
+        self.verified_fd()
     }
 
     fn verified_fd(&self) -> Result<File, Outcome> {
@@ -222,6 +242,10 @@ impl Source {
         &self.name
     }
 
+    pub fn open_identity(&self)->veyra_files::open_file::ScopedIdentity{
+        veyra_files::open_file::ScopedIdentity::from_snapshot(self.stamp.identity.dev,self.stamp.identity.ino,self.stamp.mode,self.stamp.len,
+            (self.stamp.mtime,self.stamp.mtime_ns),(self.stamp.ctime,self.stamp.ctime_ns))
+    }
     pub fn size(&self) -> u64 {
         self.stamp.len
     }
@@ -330,6 +354,10 @@ pub enum Operation {
     RestoreTrash {
         root: PathBuf,
         entry: TrashEntry,
+    },
+    EmptyTrash {
+        root: PathBuf,
+        confirmed: Vec<TrashEntry>,
     },
 }
 
@@ -1088,6 +1116,7 @@ pub struct Reply {
     pub copy_group_total_bytes: u64,
     pub copy_stopped: bool,
     pub trash: Option<TrashListing>,
+    pub trash_empty: Option<EmptyTrashReport>,
     pub restored_to: Option<Directory>,
 }
 
@@ -1107,6 +1136,7 @@ impl Reply {
             copy_group_total_bytes: 0,
             copy_stopped: false,
             trash: None,
+            trash_empty: None,
             restored_to: None,
         }
     }
@@ -1134,6 +1164,12 @@ fn run_operation_with_progress(
         Operation::DropFiles(request) => return request.execute(),
         Operation::TrashFile { from, source } => {
             trash::move_to_trash(&from, &source).map(|()| (Outcome::Trashed, None))
+        }
+        Operation::EmptyTrash { root, confirmed } => {
+            let report = trash::empty(&root, &confirmed);
+            let mut reply = Reply::plain(report.failure.unwrap_or(Outcome::Trashed));
+            reply.trash_empty = Some(report);
+            return reply;
         }
         Operation::RestoreTrash { root, entry } => {
             trash::restore(&root, &entry).map(|(directory, entry)| {

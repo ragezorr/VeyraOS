@@ -7,6 +7,7 @@ use veyra_ui::{Box2, ChromeHit, Fonts, Ink, Painter, Pixmap, WindowLightState, r
 
 pub const BASE: (u32, u32) = (740, 548);
 pub const LIVE_SIZE: (u32, u32) = (344, 176);
+pub const DISKS_PER_PAGE: usize = 4;
 const KEYBOARD_TOP: f32 = 195.;
 const KEYBOARD_PITCH: f32 = 29.;
 const KEYBOARD_ROW: f32 = 28.;
@@ -21,16 +22,27 @@ pub enum Action {
     TryLive,
     Zone(Zone),
     Disk(Disk),
+    PhysicalDisk(usize),
+    DiskPagePrev,
+    DiskPageNext,
+    RefreshDisks,
+    RefreshReadiness,
+    RetryPreflight,
+    ReturnToDisks,
+    Restart,
     Username,
     Hostname,
     Password,
+    PasswordRepeat,
+    LayoutTest,
+    CyclePasswordLayout,
 
     Confirm,
     Finish,
 }
 impl Action {
     pub fn is_field(self) -> bool {
-        matches!(self, Self::Username | Self::Hostname | Self::Password)
+        matches!(self, Self::Username | Self::Hostname | Self::Password | Self::PasswordRepeat | Self::LayoutTest)
     }
 }
 #[derive(Clone, Copy)]
@@ -42,6 +54,20 @@ pub struct Target {
 pub struct Scene<'a> {
     pub choices: &'a Choices,
     pub physical: Option<&'a crate::offline::Candidate>,
+    pub live: bool,
+    pub disks: &'a [crate::offline::Candidate],
+    pub disk_error: bool,
+    pub readiness:Option<&'a crate::offline::Readiness>,
+    pub readiness_loading:bool,
+    pub disk_loading:bool,
+    pub preflight_loading:bool,
+    pub preflight_ok:bool,
+    pub partition_summary:Option<&'a str>,
+    pub preflight_error:Option<&'a str>,
+    pub possibly_changed:bool,
+    pub boot_entry:Option<bool>,
+    pub restart_pending:bool,
+    pub disk_page: usize,
     pub step: Step,
     pub phase: Option<Phase>,
     pub error: Option<&'a str>,
@@ -52,6 +78,10 @@ pub struct Scene<'a> {
     pub maximized: bool,
     pub select_all: bool,
     pub password_len: usize,
+    pub repeat_len:usize,
+    pub passwords_match:bool,
+    pub test_text:&'a str,
+    pub input_layout_available:bool,
     pub password_strength: u8,
     pub pending_keyboard: Option<Keyboard>,
     pub account_confirmed: bool,
@@ -94,7 +124,10 @@ pub fn targets(s: &Scene<'_>) -> Vec<Target> {
         })
     };
     match s.step {
-        Step::Splash => add(Action::TryLive, Box2::at(24., s.footer(), 190., 32.), true),
+        Step::Splash => {
+            add(Action::TryLive, Box2::at(24., s.footer(), 190., 32.), true);
+            if s.live{add(Action::RefreshReadiness,Box2::at(s.cx()-69.,s.footer(),138.,32.),!s.readiness_loading);}
+        },
         Step::Live => {
             add(
                 Action::Next,
@@ -125,6 +158,7 @@ pub fn targets(s: &Scene<'_>) -> Vec<Target> {
                     s.step == Step::Keyboard || !s.choices.keyboards.contains(&k),
                 );
             }
+            add(Action::LayoutTest,Box2::at(x,429.+top,w,25.),s.input_layout_available);
         }
         Step::KeyboardOffer => {
             for (i, k) in s.choices.keyboards.iter().copied().enumerate().skip(1) {
@@ -153,34 +187,48 @@ pub fn targets(s: &Scene<'_>) -> Vec<Target> {
         }
         Step::Disk => {
             let (dx, dw) = s.disk_column();
-            let tw = (dw - 24.) / 3.;
-            for (i, k) in (if s.physical.is_some() { [Disk::Physical, Disk::LiveMedia, Disk::Mounted] } else { Disk::ALL }).into_iter().enumerate() {
-                add(
-                    Action::Disk(k),
-                    Box2::at(dx + i as f32 * (tw + 12.), 200. + top, tw, 164.),
-                    k.enabled(),
-                );
+            if s.live {
+                let first = s.disk_page * DISKS_PER_PAGE;
+                for (i, disk) in s.disks.iter().enumerate().skip(first).take(DISKS_PER_PAGE) {
+                    add(Action::PhysicalDisk(i), Box2::at(dx, 196. + top + (i-first) as f32 * 46., dw, 42.), disk.eligible());
+                }
+                add(Action::DiskPagePrev, Box2::at(dx, 390.+top, 44., 30.), s.disk_page>0);
+                add(Action::DiskPageNext, Box2::at(dx+50., 390.+top, 44., 30.), first+DISKS_PER_PAGE<s.disks.len());
+                add(Action::RefreshDisks, Box2::at(dx+dw-122., 390.+top, 122., 30.), !s.disk_loading);
+            } else {
+                let tw = (dw - 24.) / 3.;
+                for (i,k) in Disk::ALL.into_iter().enumerate() {
+                    add(Action::Disk(k), Box2::at(dx+i as f32*(tw+12.), 200.+top, tw,164.), k.enabled());
+                }
             }
         }
         Step::Account => {
-            for (i, action) in [Action::Username, Action::Hostname, Action::Password]
+            for (i, action) in [Action::Username, Action::Hostname, Action::Password,Action::PasswordRepeat]
                 .into_iter()
                 .enumerate()
             {
                 add(
                     action,
-                    Box2::at(x + 157., 201. + top + i as f32 * 47., w - 157., 35.),
-                    true,
+                    Box2::at(x + 157., 198. + top + i as f32 * 37., w - 157., 32.),
+                    !matches!(action,Action::Password|Action::PasswordRepeat)||s.input_layout_available,
                 );
             }
+            add(Action::CyclePasswordLayout,Box2::at(x+w-112.,365.+top,112.,25.),s.choices.keyboards.len()>1);
         }
-        Step::Review => add(Action::Confirm, Box2::at(x, 403. + top, w, 43.), true),
+        Step::Review => {
+            if s.real() && s.preflight_error.is_some(){add(Action::RetryPreflight,Box2::at(x,416.+top,w,30.),!s.preflight_loading);}
+            else {add(Action::Confirm, Box2::at(x, 403. + top, w, 43.), !s.real()||s.preflight_ok);}
+        },
         _ => {}
     }
     if s.step.back().is_some() {
         add(Action::Back, Box2::at(24., s.footer(), 120., 32.), true);
     }
-    if matches!(s.step, Step::Done | Step::Failed) {
+    if s.step==Step::Done && s.real(){
+        add(Action::Finish,Box2::at(24.,s.footer(),165.,32.),!s.restart_pending);
+        add(Action::Restart,Box2::at(s.size.0 as f32-194.,s.footer(),170.,32.),!s.restart_pending);
+    } else if matches!(s.step, Step::Done | Step::Failed) {
+        if s.step==Step::Failed&&s.live{add(Action::ReturnToDisks,Box2::at(24.,s.footer(),165.,32.),true);}
         add(
             Action::Finish,
             Box2::at(s.size.0 as f32 - 194., s.footer(), 170., 32.),
@@ -192,10 +240,13 @@ pub fn targets(s: &Scene<'_>) -> Vec<Target> {
             Action::Next,
             Box2::at(s.size.0 as f32 - 24. - nw, s.footer(), nw, 32.),
             s.step.next(s.choices).is_some()
+                && (s.step!=Step::Splash || !s.live || s.readiness.is_some_and(|r|r.worker))
                 && (s.step != Step::KeyboardExtra
                     || s.pending_keyboard
                         .is_some_and(|k| !s.choices.keyboards.contains(&k)))
-                && (s.step != Step::Review || s.account_confirmed),
+                && (s.step != Step::Review || (s.account_confirmed && (!s.real()||s.preflight_ok)))
+                && (s.step != Step::Account || (s.passwords_match&&(s.input_layout_available||s.password_len==0)))
+                && (s.step != Step::Disk || !s.live || s.physical.is_some_and(|d|d.eligible())),
         );
     }
     v
@@ -353,20 +404,21 @@ fn hero(d: &mut Painter<'_>, s: &Scene<'_>, _fonts: &Fonts, ink: Ink, sub: Ink) 
         false,
         sub,
     );
-    centered(
-        d,
-        s.t(
-            "Добро пожаловать в мастер установки",
-            "Ласкаво просимо до майстра встановлення",
-            "Welcome to the installation assistant",
-        ),
-        cx,
-        416. + top,
-        550.,
-        13.,
-        false,
-        sub,
-    );
+    if s.live {
+        use crate::offline::Network;
+        let known=s.readiness.as_ref();
+        let (line,color)=if s.readiness_loading{(s.t("Проверяем готовность Live…","Перевіряємо готовність Live…","Checking Live readiness…"),sub)}
+            else if known.is_some_and(|r|r.worker){(s.t("Служба установки готова","Служба встановлення готова","Installer service ready"),theme(s.dark,0x257a42,0xa7e0b5))}
+            else{(s.t("Установка недоступна. Повторите проверку или попробуйте Live.","Встановлення недоступне. Повторіть перевірку або спробуйте Live.","Installer unavailable. Check again or try Live."),theme(s.dark,0xb84c42,0xf89c92))};
+        centered(d,line,cx,416.+top,570.,12.,true,color);
+        if let Some(r)=known{
+            let network=match r.network{Network::Connected=>s.t("Сеть подключена","Мережа підключена","Network connected"),Network::Offline=>s.t("Без сети · offline","Без мережі · offline","Offline · optional"),Network::NoAdapter=>s.t("Нет сетевого адаптера","Немає мережевого адаптера","No network adapter"),Network::Unavailable=>s.t("Сеть не подтверждена","Мережу не підтверджено","Network unverified")};
+            let audio=if r.audio{s.t("Звук готов","Звук готовий","Audio ready")}else{s.t("Звук не подтверждён","Звук не підтверджено","Audio unverified")};
+            centered(d,&format!("{} · {}",network,audio),cx,438.+top,570.,11.,false,sub);
+        }
+    } else {
+        centered(d,s.t("Добро пожаловать в мастер установки","Ласкаво просимо до майстра встановлення","Welcome to the installation assistant"),cx,416.+top,550.,13.,false,sub);
+    }
 }
 fn glyph(d: &mut Painter<'_>, s: &Scene<'_>, cx: f32, y: f32, step: Step) {
     let a = rgb(0x0076f5);
@@ -516,9 +568,9 @@ fn label(s: &Scene<'_>) -> (&'static str, &'static str) {
                 "Choose the region for date and time.",
             ),
         ),
-        Step::Disk if s.physical.is_some() => (
+        Step::Disk if s.live => (
             s.t("Диск установки","Диск встановлення","Installation disk"),
-            s.t("Выберите пустой отдельный диск.","Оберіть порожній окремий диск.","Choose the blank separate disk."),
+            s.t("Выберите накопитель для полной установки.","Оберіть накопичувач для повного встановлення.","Select a drive for a full installation."),
         ),
         Step::Disk => (
             s.t("Выберите диск", "Виберіть диск", "Select a disk"),
@@ -587,6 +639,11 @@ fn label(s: &Scene<'_>) -> (&'static str, &'static str) {
                 "Розмітку GPT та файлові системи успішно перевірено.",
                 "GPT and filesystems successfully verified.",
             ),
+        ),
+        Step::Failed if s.live => (
+            s.t("Установка остановлена","Встановлення зупинено","Installation stopped"),
+            if s.possibly_changed {s.t("Выбранный диск мог быть изменён. Установка не завершена.","Обраний диск міг бути змінений. Встановлення не завершено.","The selected drive may have changed. Installation is incomplete.")}
+            else {s.t("Запись на диск не началась.","Запис на диск не почався.","No disk writes have begun.")},
         ),
         Step::Failed => (
             s.t(
@@ -733,7 +790,7 @@ pub fn render(s: &Scene<'_>, fonts: &Fonts) -> Option<Pixmap> {
                     "Previously added layouts cannot be selected again.",
                 )
             };
-            centered(&mut d, detail, cx, 446. + top, 570., 12., false, sub);
+            let _=detail; // Test field below shows actual selected XKB output.
         }
         Step::KeyboardOffer => {
             for (i, k) in s.choices.keyboards.iter().enumerate() {
@@ -767,44 +824,28 @@ pub fn render(s: &Scene<'_>, fonts: &Fonts) -> Option<Pixmap> {
                 sub,
             );
         }
+        Step::Disk if s.live => {
+            if s.disks.is_empty() {
+                centered(&mut d, if s.disk_loading {s.t("Поиск накопителей…","Пошук накопичувачів…","Detecting drives…")} else if s.disk_error { s.t("Служба установщика недоступна. Обновите список.","Служба встановлювача недоступна. Оновіть список.","Installer service unavailable. Refresh the list.") } else { s.t("Накопители не обнаружены.","Накопичувачі не знайдено.","No drives detected.") },cx,275.+top,570.,15.,true,sub);
+            }
+            let (dx,_) = s.disk_column();
+            let pages=s.disks.len().div_ceil(DISKS_PER_PAGE).max(1);
+            d.text(&format!("{}/{}",s.disk_page+1,pages),dx+108.,410.+top,12.,false,sub);
+            centered(&mut d,s.t("Все данные на выбранном диске будут удалены после подтверждения.","Усі дані на обраному диску буде видалено після підтвердження.","All data on the selected drive will be erased after confirmation."),cx,441.+top,570.,12.,true,theme(s.dark,0xb84c42,0xf89c92));
+        }
         Step::Disk => {
-            centered(
-                &mut d,
-                if s.physical.is_some() { "GPT / UEFI · EFI 1 GiB · ext4" } else { s.t(
-                    "GPT / UEFI · EFI 512 МиБ · ext4",
-                    "GPT / UEFI · EFI 512 МіБ · ext4",
-                    "GPT / UEFI · EFI 512 MiB · ext4",
-                ) },
-                cx,
-                394. + top,
-                570.,
-                13.,
-                true,
-                ink,
-            );
-            centered(
-                &mut d,
-                if s.physical.is_some() { s.t("Только пустой отдельный диск. Существующие разделы защищены.","Тільки порожній окремий диск. Існуючі розділи захищено.","Only a blank separate disk. Existing partitions are protected.") } else { s.t(
-                    "Доступен только временный файл. Реальные диски защищены.",
-                    "Доступний лише тимчасовий файл. Реальні диски захищено.",
-                    "Only a temporary file is available. Real disks are protected.",
-                ) },
-                cx,
-                418. + top,
-                570.,
-                12.,
-                false,
-                sub,
-            );
+            centered(&mut d,s.t("GPT / UEFI · EFI 512 МиБ · ext4","GPT / UEFI · EFI 512 МіБ · ext4","GPT / UEFI · EFI 512 MiB · ext4"),cx,394.+top,570.,13.,true,ink);
+            centered(&mut d,s.t("Доступен только временный файл. Реальные диски защищены.","Доступний лише тимчасовий файл. Реальні диски захищено.","Only a temporary file is available. Real disks are protected."),cx,418.+top,570.,12.,false,sub);
         }
         Step::Account => {
             let labels = [
                 s.t("Имя пользователя", "Ім’я користувача", "Username"),
                 s.t("Имя компьютера", "Ім’я комп’ютера", "Computer name"),
                 s.t("Пароль", "Пароль", "Password"),
+                s.t("Повтор пароля","Повтор пароля","Repeat password"),
             ];
             for (i, label) in labels.into_iter().enumerate() {
-                d.text(label, x, 223. + top + i as f32 * 47., 13., true, ink);
+                d.text(label, x, 218. + top + i as f32 * 37., 13., true, ink);
             }
             let (text, meter) = match s.password_strength {
                 0 => (s.t("Без пароля", "Без пароля", "No password"), sub),
@@ -826,7 +867,7 @@ pub fn render(s: &Scene<'_>, fonts: &Fonts) -> Option<Pixmap> {
             let seg = (mw - 8.) / 3.;
             for i in 0..3 {
                 d.fill(
-                    Box2::at(mx + i as f32 * (seg + 4.), 343. + top, seg, 5.),
+                    Box2::at(mx + i as f32 * (seg + 4.), 347. + top, seg, 5.),
                     2.5,
                     if i < s.password_strength as usize {
                         meter
@@ -836,6 +877,7 @@ pub fn render(s: &Scene<'_>, fonts: &Fonts) -> Option<Pixmap> {
                 );
             }
             d.text(text, mx, 365. + top, 12., true, meter);
+            if !s.passwords_match{d.text(s.t("Пароли не совпадают","Паролі не збігаються","Passwords differ"),x,385.+top,11.,true,theme(s.dark,0xb84c42,0xf89c92));}
             centered(
                 &mut d,
                 s.t(
@@ -866,13 +908,13 @@ pub fn render(s: &Scene<'_>, fonts: &Fonts) -> Option<Pixmap> {
             );
         }
         Step::Review => {
-            let labels = [
+            let mut labels = vec![
                 (
                     s.t("Система", "Система", "System"),
                     "Veyra OS / Arch Linux".into(),
                 ),
-                (s.t("Диск", "Диск", "Disk"), if s.real(){s.physical.map(|d|d.label()).unwrap_or_default()}else{"Virtual 24 GiB · GPT".into()}),
-                ("EFI / root", if s.real(){"1 GiB FAT32 / ext4".into()}else{"512 MiB FAT32 / ext4".into()}),
+                (s.t("Диск", "Диск", "Disk"), if s.real(){s.physical.map(|d|format!("{} · {} {}",d.label(),d.partitions,s.t("разд.","розд.","parts"))).unwrap_or_default()}else{"Virtual 24 GiB · GPT".into()}),
+                ("EFI / root", if s.real(){s.physical.map(|d|format!("1 GiB FAT32 / {:.1} GiB ext4",d.bytes as f64/veyra_installer::GIB as f64-1.)).unwrap_or_default()}else{"512 MiB FAT32 / ext4".into()}),
                 (
                     s.t("Язык", "Мова", "Locale"),
                     s.choices.language.locale().into(),
@@ -903,54 +945,45 @@ pub fn render(s: &Scene<'_>, fonts: &Fonts) -> Option<Pixmap> {
                     },
                 ),
             ];
+            if s.real(){let details=match s.partition_summary{Some("empty")=>s.t("Нет разделов","Немає розділів","No partitions"),Some(d)=>d,None=>"…"};labels.insert(2,(s.t("Сейчас","Зараз","Current"),details.to_owned()));}
             d.fill(Box2::at(x, 195. + top, cw, 196.), 12., card);
             for (i, (key, val)) in labels.iter().enumerate() {
-                let y = 209. + top + i as f32 * 21.;
+                let y = 208. + top + i as f32 * if s.real(){19.}else{21.};
                 d.text(key, x + 14., y, 12., false, sub);
-                let at = (x + cw - 14. - d.measure(val, 12., false)).max(x + 125.);
-                d.text(val, at, y, 12., false, ink);
+                let mut text=val.clone();let limit=cw-140.;while !text.is_empty()&&d.measure(&text,11.,false)>limit-8.{text.pop();}
+                if text.len()<val.len(){text.push('…');}
+                let at = (x + cw - 14. - d.measure(&text, 11., false)).max(x + 125.);
+                d.text(&text, at, y, 11., false, ink);
                 if i < labels.len() - 1 {
                     d.fill(Box2::at(x + 12., y + 7., cw - 24., 1.), 0., edge);
                 }
             }
+            if s.real(){
+                let status=if s.preflight_loading {s.t("Проверка образа и условий…","Перевірка образу й умов…","Checking payload and requirements…")}
+                    else if s.preflight_ok {s.t("Предварительная проверка пройдена","Попередню перевірку пройдено","Preflight passed")}
+                    else {s.t("Проверка не пройдена. Проверьте параметры.","Перевірку не пройдено. Перевірте параметри.","Preflight failed. Check settings.")};
+                let text=s.preflight_error.unwrap_or(status);
+                centered(&mut d,text,cx,398.+top,570.,10.5,false,if s.preflight_error.is_some(){theme(s.dark,0xb84c42,0xf89c92)}else{sub});
+            }
         }
         Step::Installing | Step::Done => {
             let done = s.step == Step::Done;
-            let progress = s
-                .phase
-                .and_then(|p| Phase::ALL.iter().position(|&a| a == p))
-                .unwrap_or(0);
-            let labels = [
-                s.t(
-                    "Таблица разделов GPT",
-                    "Таблиця розділів GPT",
-                    "GPT partition table",
-                ),
-                s.t(
-                    "Файловые системы FAT32 / ext4",
-                    "Файлові системи FAT32 / ext4",
-                    "FAT32 / ext4 filesystems",
-                ),
-                if s.real(){s.t("Копирование системы и загрузчик","Копіювання системи та завантажувач","System files and bootloader")}else{s.t(
-                    "Тестовые данные и сборка образа",
-                    "Тестові дані та збирання образу",
-                    "Test data and image assembly",
-                )},
-                s.t(
-                    "Независимая проверка",
-                    "Незалежна перевірка",
-                    "Independent verification",
-                ),
-            ];
-            let ratio = if done {
-                1.
-            } else {
-                (progress as f32 + 0.3) / 4.
-            };
+            let phases:&[Phase]=if s.real(){&Phase::LIVE}else{&Phase::ALL};
+            let progress=s.phase.and_then(|p|phases.iter().position(|&a|a==p)).unwrap_or(0);
+            let labels:Vec<&str>=phases.iter().map(|p|match p{
+                Phase::Preflight=>s.t("Проверка условий и образа","Перевірка умов та образу","Preflight and payload"),
+                Phase::Partition=>s.t("Таблица разделов GPT","Таблиця розділів GPT","GPT partition table"),
+                Phase::Filesystems=>s.t("Файловые системы FAT32 / ext4","Файлові системи FAT32 / ext4","FAT32 / ext4 filesystems"),
+                Phase::Fixture=>s.t("Тестовые данные и сборка образа","Тестові дані й образ","Test data and image assembly"),
+                Phase::Copy=>s.t("Копирование системы","Копіювання системи","Copy system"),
+                Phase::Configure=>s.t("Настройка системы и загрузчика","Налаштування системи й завантажувача","Configure system and bootloader"),
+                Phase::Verify=>s.t("Независимая проверка","Незалежна перевірка","Independent verification"),
+            }).collect();
+            let ratio=if done{1.}else{progress as f32/phases.len() as f32};
             d.fill(Box2::at(x, 213. + top, cw, 7.), 3.5, edge);
             d.fill(Box2::at(x, 213. + top, cw * ratio, 7.), 3.5, accent);
             for (i, label) in labels.iter().enumerate() {
-                let y = 257. + top + i as f32 * 34.;
+                let y = 245. + top + i as f32 * if s.real(){27.}else{34.};
                 let complete = done || i < progress;
                 let current = !done && i == progress;
                 d.fill(
@@ -972,9 +1005,13 @@ pub fn render(s: &Scene<'_>, fonts: &Fonts) -> Option<Pixmap> {
                     if complete || current { ink } else { sub },
                 );
             }
-            centered(&mut d,if s.real(){s.t("Автономная установка без сети.","Автономне встановлення без мережі.","Offline installation without network.")}else{s.t("Это ещё не загрузочная ОС: системные файлы и загрузчик будут добавлены в ISO.","Це ще не завантажувальна ОС: системні файли й завантажувач буде додано до ISO.","Not a bootable OS yet: the system payload and boot loader will be added with the ISO.")},cx,409.+top,cw,12.,false,sub);
+            if s.real() && done {
+                let message=if let Some(error)=s.error{error}else{match s.boot_entry{Some(true)=>s.t("Запись UEFI создана, порядок загрузки не изменён.","Запис UEFI створено, порядок завантаження не змінено.","UEFI entry created; boot order unchanged."),_=>s.t("Резервный EFI-загрузчик готов. Выберите установленный диск в меню UEFI.","Резервний EFI-завантажувач готовий. Оберіть встановлений диск у меню UEFI.","Fallback EFI ready. Select the installed disk in UEFI menu.")}};
+                centered(&mut d,message,cx,409.+top,570.,12.,false,sub);
+            }
+            else {centered(&mut d,if s.real(){s.t("Автономная установка без сети.","Автономне встановлення без мережі.","Offline installation without network.")}else{s.t("Это ещё не загрузочная ОС: системные файлы и загрузчик будут добавлены в ISO.","Це ще не завантажувальна ОС: системні файли й завантажувач буде додано до ISO.","Not a bootable OS yet: the system payload and boot loader will be added with the ISO.")},cx,409.+top,cw,12.,false,sub);}
         }
-        Step::Failed => wrap(
+        Step::Failed => {wrap(
             &mut d,
             s.error.unwrap_or("Unknown error"),
             x,
@@ -982,7 +1019,7 @@ pub fn render(s: &Scene<'_>, fonts: &Fonts) -> Option<Pixmap> {
             cw,
             13.,
             ink,
-        ),
+        );if s.live{centered(&mut d,"/run/veyra-install/install.log",cx,409.+top,570.,12.,false,sub);}},
         _ => {}
     }
     for item in targets(s) {
@@ -1000,6 +1037,7 @@ pub fn render(s: &Scene<'_>, fonts: &Fonts) -> Option<Pixmap> {
             }
             Action::Zone(z) => s.choices.zone == z,
             Action::Disk(d) => s.choices.disk == Some(d),
+            Action::PhysicalDisk(i) => s.disks.get(i).is_some_and(|d|s.physical==Some(d)),
             Action::Confirm => s.choices.confirmed,
             _ => false,
         };
@@ -1009,10 +1047,13 @@ pub fn render(s: &Scene<'_>, fonts: &Fonts) -> Option<Pixmap> {
             | Action::Finish
             | Action::TryLive
             | Action::AddKeyboard
-            | Action::RemoveKeyboard(_) => {
+            | Action::RemoveKeyboard(_)
+            | Action::DiskPagePrev
+            | Action::DiskPageNext
+            | Action::RefreshDisks | Action::RefreshReadiness | Action::RetryPreflight | Action::ReturnToDisks | Action::Restart | Action::CyclePasswordLayout => {
                 let primary = matches!(
                     item.action,
-                    Action::Next | Action::Finish | Action::AddKeyboard
+                    Action::Next | Action::Finish | Action::AddKeyboard | Action::Restart | Action::RetryPreflight
                 );
                 d.fill(
                     r,
@@ -1054,6 +1095,14 @@ pub fn render(s: &Scene<'_>, fonts: &Fonts) -> Option<Pixmap> {
                         s.t("Добавить раскладку", "Додати розкладку", "Add layout")
                     }
                     Action::RemoveKeyboard(_) => s.t("Удалить", "Видалити", "Remove"),
+                    Action::DiskPagePrev => "‹",
+                    Action::DiskPageNext => "›",
+                    Action::RefreshDisks => s.t("Обновить", "Оновити", "Refresh"),
+                    Action::RefreshReadiness => s.t("Проверить","Перевірити","Check again"),
+                    Action::RetryPreflight => s.t("Повторить проверку","Повторити перевірку","Retry preflight"),
+                    Action::ReturnToDisks => s.t("К выбору диска","До вибору диска","Select disk again"),
+                    Action::CyclePasswordLayout=>s.choices.login_keyboard().name(),
+                    Action::Restart => if s.restart_pending{s.t("Перезагрузка…","Перезавантаження…","Restarting…")}else{s.t("Перезагрузить","Перезавантажити","Restart")},
                     Action::Finish => s.t("Закрыть", "Закрити", "Close"),
                     Action::Next if s.step == Step::Splash => s.t(
                         "Установить Veyra OS",
@@ -1072,7 +1121,7 @@ pub fn render(s: &Scene<'_>, fonts: &Fonts) -> Option<Pixmap> {
                     Action::Next if s.step == Step::KeyboardExtra => {
                         s.t("Добавить", "Додати", "Add")
                     }
-                    Action::Next if s.step == Step::Review && s.real() => s.t("Установить","Встановити","Install"),
+                    Action::Next if s.step == Step::Review && s.real() => s.t("Стереть и установить","Стерти й встановити","Erase and install"),
                     Action::Next if s.step == Step::Review => {
                         s.t("Проверить образ", "Перевірити образ", "Rehearse")
                     }
@@ -1093,7 +1142,7 @@ pub fn render(s: &Scene<'_>, fonts: &Fonts) -> Option<Pixmap> {
                     },
                 );
             }
-            Action::Username | Action::Hostname | Action::Password => {
+            Action::Username | Action::Hostname | Action::Password | Action::PasswordRepeat | Action::LayoutTest => {
                 d.fill(r, 8., if focus { accent } else { edge });
                 d.fill(r.inset(1.5), 7., card);
                 // Only masked bullet counts reach the renderer, never the secret.
@@ -1101,6 +1150,8 @@ pub fn render(s: &Scene<'_>, fonts: &Fonts) -> Option<Pixmap> {
                     Action::Username => s.choices.username.clone(),
                     Action::Hostname => s.choices.hostname.clone(),
                     Action::Password => "•".repeat(s.password_len),
+                    Action::PasswordRepeat=>"•".repeat(s.repeat_len),
+                    Action::LayoutTest=>s.test_text.to_owned(),
                     _ => String::new(),
                 };
                 let mut val = full.as_str();
@@ -1117,7 +1168,8 @@ pub fn render(s: &Scene<'_>, fonts: &Fonts) -> Option<Pixmap> {
                     let ww = d.measure(&visible, 14., false).max(1.).min(r.w - 20.);
                     d.fill(Box2::at(r.x + 9., r.y + 6., ww + 3., 23.), 3., sel);
                 }
-                if item.action == Action::Password && visible.is_empty() && !focus {
+                if item.action==Action::LayoutTest && visible.is_empty(){d.text(s.t("Проверьте раскладку здесь","Перевірте розкладку тут","Test keyboard here"),r.x+11.,r.y+17.,12.,false,sub);}
+                else if matches!(item.action,Action::Password|Action::PasswordRepeat) && visible.is_empty() && !focus {
                     d.text(
                         s.t("Необязательно", "Необов’язково", "Optional"),
                         r.x + 11.,
@@ -1148,7 +1200,7 @@ pub fn render(s: &Scene<'_>, fonts: &Fonts) -> Option<Pixmap> {
                 }
                 wrap(
                     &mut d,
-                    if s.real() { s.t("Подтверждаю разметку выбранного диска. Данные на нём будут уничтожены.","Підтверджую розмітку вибраного диска. Дані на ньому буде знищено.","I confirm partitioning the selected disk. Its data will be erased.") } else { s.t(
+                    if s.real() { s.t("Подтверждаю полное стирание всех разделов и данных выбранного диска.","Підтверджую повне стирання всіх розділів і даних обраного диска.","I confirm erasing all partitions and data on the selected drive.") } else { s.t(
                         "Подтверждаю создание только тестового образа.",
                         "Підтверджую створення лише тестового образу.",
                         "I confirm creating the test image only.",
@@ -1159,6 +1211,26 @@ pub fn render(s: &Scene<'_>, fonts: &Fonts) -> Option<Pixmap> {
                     12.,
                     ink,
                 );
+            }
+            Action::PhysicalDisk(i) => {
+                let disk=&s.disks[i];
+                d.fill(r,8.,if selected { accent } else { edge });
+                d.fill(r.inset(if selected {2.}else{1.}),7.,if selected || hover&&item.enabled {sel}else{card});
+                let status=match disk.status.as_str(){
+                    "ready"=>s.t("Можно стереть","Можна стерти","Erase available"),
+                    "usb"=>s.t("USB защищён","USB захищено","USB protected"),
+                    "active"=>s.t("Активный диск","Активний диск","Active drive"),
+                    "size"=>s.t("Недопустимый размер","Недопустимий розмір","Unsupported size"),
+                    "identity"=>s.t("Нет идентификатора","Немає ідентифікатора","No stable identity"),
+                    "signature"=>s.t("Неясная разметка","Неясна розмітка","Ambiguous signatures"),
+                    "unsupported"=>s.t("Не поддерживается","Не підтримується","Unsupported"),
+                    _=>s.t("Защищён","Захищено","Protected"),
+                };
+                let meta=format!("{} · {} {}",disk.label(),disk.partitions,s.t("разд.","розд.","partitions"));
+                let model=words(&d,&disk.model,13.,r.w-210.,true).into_iter().next().unwrap_or_default();
+                d.text(&model,r.x+13.,r.y+16.,13.,true,if item.enabled {ink}else{sub});
+                d.text(&meta,r.x+13.,r.y+32.,11.,false,sub);
+                d.text(status,r.x+r.w-13.-d.measure(status,11.,false),r.y+25.,11.,false,if item.enabled {accent}else{sub});
             }
             Action::Disk(k) => {
                 d.fill(r, 13., if selected { accent } else { edge });
@@ -1323,7 +1395,7 @@ pub fn render(s: &Scene<'_>, fonts: &Fonts) -> Option<Pixmap> {
             Step::Review => 6,
             _ => 7,
         };
-        let status = s.t("Тестовый режим", "Тестовий режим", "Rehearsal mode");
+        let status = if s.live {s.t("Установка системы","Встановлення системи","System installation")}else{s.t("Тестовый режим", "Тестовий режим", "Rehearsal mode")};
         d.center(
             &format!("{step}/7  ·  {status}"),
             cx,
@@ -1334,11 +1406,7 @@ pub fn render(s: &Scene<'_>, fonts: &Fonts) -> Option<Pixmap> {
         );
     } else {
         d.center(
-            s.t(
-                "Тестовый режим · Диски ПК защищены",
-                "Тестовий режим · Диски ПК захищено",
-                "Rehearsal mode · Host disks protected",
-            ),
+            if s.live {s.t("Live · Установка только после подтверждения","Live · Встановлення лише після підтвердження","Live · Installation requires confirmation")}else{s.t("Тестовый режим · Диски ПК защищены","Тестовий режим · Диски ПК захищено","Rehearsal mode · Host disks protected")},
             cx,
             h - 65.,
             11.,
@@ -1352,6 +1420,63 @@ pub fn render(s: &Scene<'_>, fonts: &Fonts) -> Option<Pixmap> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn live_inventory_never_falls_back_to_demo_and_pages_protected_drives() {
+        use crate::offline::Candidate;
+        let mut disks=vec![Candidate::parse("DISK sda 8039464960 2 usb 555342 -").unwrap()];
+        for (i,name) in ["vda","vdb","vdc","vdd","vde"].into_iter().enumerate() {
+            disks.push(Candidate::parse(&format!("DISK {name} 25769803776 1 ready 535344 {:064x}",i+1)).unwrap());
+        }
+        let mut c=Choices::default();
+        let mut scene=Scene{choices:&c,physical:None,live:true,disks:&disks,disk_error:false,readiness:None,readiness_loading:false,disk_loading:false,preflight_loading:false,preflight_ok:false,partition_summary:None,preflight_error:None,possibly_changed:false,boot_entry:None,restart_pending:false,disk_page:0,step:Step::Disk,phase:None,error:None,dark:false,size:(660,520),scale:1,active:true,maximized:false,select_all:false,password_len:0,repeat_len:0,passwords_match:true,test_text:"",input_layout_available:true,password_strength:0,pending_keyboard:None,account_confirmed:false,hover:None,focus:None,chrome:None};
+        let fonts=Fonts::load().unwrap();
+        for (dark,scale) in [(false,1),(true,2)] {
+            scene.dark=dark;scene.scale=scale;
+            let frame=render(&scene,&fonts).expect("live disk list renders");
+            assert_eq!(frame.width(),scene.size.0*scale);
+            assert_eq!(frame.height(),scene.size.1*scale);
+        }
+        let targets1=targets(&scene);
+        assert!(!targets1.iter().any(|t|matches!(t.action,Action::Disk(_))));
+        assert!(!targets1.iter().find(|t|t.action==Action::PhysicalDisk(0)).unwrap().enabled);
+        assert!(targets1.iter().find(|t|t.action==Action::DiskPageNext).unwrap().enabled);
+        assert!(!targets1.iter().find(|t|t.action==Action::Next).unwrap().enabled);
+        scene.disk_page=1;
+        assert_eq!(targets(&scene).iter().filter(|t|matches!(t.action,Action::PhysicalDisk(_))).count(),2);
+        scene.disks=&[];scene.disk_page=0;scene.disk_error=true;
+        assert!(!targets(&scene).iter().any(|t|matches!(t.action,Action::Disk(_)|Action::PhysicalDisk(_))));
+        assert!(!targets(&scene).iter().find(|t|t.action==Action::Next).unwrap().enabled);
+        drop(scene);
+        c.disk=Some(Disk::Physical);
+        assert!(Step::Disk.next(&c).is_some());
+    }
+    #[test]
+    fn live_welcome_ready_gates_install_not_try_or_offline() {
+        use crate::offline::{Readiness,Network};
+        let c=Choices::default();let mut scene=Scene{choices:&c,physical:None,live:true,disks:&[],disk_error:false,readiness:None,readiness_loading:true,disk_loading:false,preflight_loading:false,preflight_ok:false,partition_summary:None,preflight_error:None,possibly_changed:false,boot_entry:None,restart_pending:false,disk_page:0,step:Step::Splash,phase:None,error:None,dark:false,size:(660,520),scale:1,active:true,maximized:false,select_all:false,password_len:0,repeat_len:0,passwords_match:true,test_text:"",input_layout_available:true,password_strength:0,pending_keyboard:None,account_confirmed:false,hover:None,focus:None,chrome:None};
+        let enabled=|s:&Scene<'_>,a|targets(s).iter().find(|t|t.action==a).unwrap().enabled;
+        assert!(!enabled(&scene,Action::Next));assert!(enabled(&scene,Action::TryLive));assert!(!enabled(&scene,Action::RefreshReadiness));
+        let unavailable=Readiness{worker:false,network:Network::Unavailable,audio:false};scene.readiness=Some(&unavailable);scene.readiness_loading=false;
+        assert!(!enabled(&scene,Action::Next));assert!(enabled(&scene,Action::RefreshReadiness));
+        let offline=Readiness{worker:true,network:Network::NoAdapter,audio:false};scene.readiness=Some(&offline);assert!(enabled(&scene,Action::Next));
+        let fonts=Fonts::load().unwrap();for scale in [1,2]{for dark in [false,true]{scene.scale=scale;scene.dark=dark;assert!(render(&scene,&fonts).is_some());}}
+        scene.live=false;scene.readiness=None;assert!(enabled(&scene,Action::Next));
+    }
+    #[test]
+    fn review_gates_formatting_and_failure_is_truthful_both_languages() {
+        use crate::offline::Candidate;
+        let disk=Candidate::parse(&format!("DISK vda 25769803776 3 ready 535344 {}","a".repeat(64))).unwrap();
+        let mut choices=Choices{disk:Some(Disk::Physical),confirmed:true,..Default::default()};
+        for language in Language::ALL {choices.language=language;
+            let mut scene=Scene{choices:&choices,physical:Some(&disk),live:true,disks:&[],disk_error:false,readiness:None,readiness_loading:false,disk_loading:false,preflight_loading:true,preflight_ok:false,partition_summary:None,preflight_error:None,possibly_changed:false,boot_entry:None,restart_pending:false,disk_page:0,step:Step::Review,phase:None,error:None,dark:false,size:BASE,scale:1,active:true,maximized:false,select_all:false,password_len:0,repeat_len:0,passwords_match:true,test_text:"",input_layout_available:true,password_strength:0,pending_keyboard:None,account_confirmed:true,hover:None,focus:None,chrome:None};
+            assert!(targets(&scene).iter().filter(|t|matches!(t.action,Action::Next|Action::Confirm)).all(|t|!t.enabled));
+            scene.preflight_loading=false;scene.preflight_ok=true;scene.partition_summary=Some("1: ext4 24.0 GiB");
+            assert!(targets(&scene).iter().filter(|t|matches!(t.action,Action::Next|Action::Confirm)).all(|t|t.enabled));
+            scene.step=Step::Failed;scene.possibly_changed=false;let safe=label(&scene).1;scene.possibly_changed=true;let changed=label(&scene).1;assert_ne!(safe,changed);
+            let fonts=Fonts::load().unwrap();for scale in [1,2]{for dark in [false,true]{scene.scale=scale;scene.dark=dark;assert!(render(&scene,&fonts).is_some());}}
+            scene.step=Step::Account;scene.passwords_match=false;assert!(!targets(&scene).iter().find(|t|t.action==Action::Next).unwrap().enabled);
+        }
+    }
     #[test]
     fn navigation_and_list_targets_fit_all_supported_sizes_and_steps() {
         let steps = [
@@ -1374,6 +1499,12 @@ mod tests {
                 let s = Scene {
                     choices: &c,
                     physical: None,
+                    live: false,
+                    disks: &[],
+                    disk_error: false,
+                    readiness:None,readiness_loading:false,
+                    disk_loading:false,preflight_loading:false,preflight_ok:false,partition_summary:None,preflight_error:None,possibly_changed:false,boot_entry:None,restart_pending:false,
+                    disk_page: 0,
                     step,
                     phase: None,
                     error: None,
@@ -1384,6 +1515,7 @@ mod tests {
                     maximized: false,
                     select_all: false,
                     password_len: 0,
+                    repeat_len:0,passwords_match:true,test_text:"",input_layout_available:true,
                     password_strength: 0,
                     pending_keyboard: None,
                     account_confirmed: false,

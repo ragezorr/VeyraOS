@@ -1,0 +1,33 @@
+# VeyraOS original medallion. No imitation of another OS's logo.
+Window.SetBackgroundTopColor (0.039, 0.050, 0.082);
+Window.SetBackgroundBottomColor (0.016, 0.023, 0.043);
+w = Window.GetWidth();
+h = Window.GetHeight();
+logo_image = Image("logo.png");
+logo = Sprite(logo_image);
+logo.SetX((w-logo_image.GetWidth())/2);
+logo.SetY(h*0.43-logo_image.GetHeight()/2);
+name_image = Image.Text("VeyraOS", 0.93, 0.95, 1.0, 1.0, "Sans Bold 24");
+name = Sprite(name_image);
+name.SetX((w-name_image.GetWidth())/2);
+name.SetY(h*0.43+logo_image.GetHeight()/2+14);
+track_image = Image("track.png");
+track = Sprite(track_image);
+bx = (w-track_image.GetWidth())/2;
+by = name.GetY()+name_image.GetHeight()+35;
+track.SetX(bx);
+track.SetY(by);
+fill_image = Image("fill.png");
+fill = Sprite();
+fill.SetX(bx);
+fill.SetY(by);
+fill.SetOpacity(0);
+fun update_progress(time, progress) {
+    # Use Plymouth's reported progress; no synthetic timer or artificial delay.
+    amount = Math.Int(Math.Clamp(progress, 0, 1)*track_image.GetWidth());
+    if (amount > 0) {
+        fill.SetImage(fill_image.Scale(amount, track_image.GetHeight()));
+        fill.SetOpacity(1);
+    }
+}
+Plymouth.SetBootProgressFunction(update_progress);

@@ -2,6 +2,7 @@ mod battery_chart;
 mod battery_history;
 mod control_client;
 mod dock_view;
+mod display_arrangement;
 mod hardware_data;
 mod keyboard_view;
 mod network_data;
@@ -62,6 +63,11 @@ struct CapturedControl {
     generation: u64,
 }
 
+struct MonitorDrag {
+    id:u32, start:(f64,f64), scale:f32, topology:u64,generation:u64,
+    original:veyra_ui::display_ipc::DisplayLayout,
+    proposed:Option<veyra_ui::display_ipc::DisplayLayout>,
+}
 struct App {
     registry: RegistryState,
     seats: SeatState,
@@ -96,6 +102,9 @@ struct App {
     slider_focus: Option<ControlTarget>,
     keyboard_slider: Option<(ControlTarget, Keysym)>,
     captured_radio: Option<(RadioAction, u64)>,
+    display_selected:Option<u32>,
+    monitor_drag:Option<MonitorDrag>,
+    captured_display: Option<(veyra_ui::display_ipc::DisplayRequest,u64)>,
     radio_dialog: Option<Dialog>,
     battery_period: HistoryPeriod,
     sound_direction: DeviceDirection,
@@ -294,6 +303,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         slider_focus: None,
         keyboard_slider: None,
         captured_radio: None,
+        display_selected:None,monitor_drag:None,
+        captured_display: None,
         radio_dialog: None,
         battery_period: HistoryPeriod::Day,
         sound_direction: DeviceDirection::Output,
@@ -493,6 +504,7 @@ impl App {
             dock.prefs = action.apply(dock.prefs);
         }
         view::Scene {
+            display_selected:self.display_selected,display_preview:self.monitor_drag.as_ref().and_then(|d|d.proposed),
             dock,
             keyboard: self.input_panel.clone(),
             page: self.page,
@@ -577,6 +589,22 @@ impl App {
                     },
                     bounds(r)
                 ),
+                Hit::Display(action) => {
+                    let kind=match action {
+                        veyra_ui::display_ipc::DisplayRequest::Apply{..}=>"display-apply",
+                        veyra_ui::display_ipc::DisplayRequest::ApplyLayout{..}=>"display-layout",
+                        veyra_ui::display_ipc::DisplayRequest::Keep{..}=>"display-keep",
+                        veyra_ui::display_ipc::DisplayRequest::Revert{..}=>"display-revert",
+                    };
+                    if let veyra_ui::display_ipc::DisplayRequest::Apply{config,..}=action {
+                        println!("settings display row kind={kind} mode={} scale={} rect={}",config.mode,config.scale_percent,bounds(r));
+                    } else if let veyra_ui::display_ipc::DisplayRequest::ApplyLayout{layout,..}=action {
+                        let placements=layout.entries().map(|p| format!("{}:{}:{}:{}:{}",p.config.output,p.config.mode,p.config.scale_percent,p.x,p.y)).collect::<Vec<_>>().join(",");
+                        println!("settings display row kind={kind} primary={} extended={} placements={placements} rect={}",layout.primary,layout.extended,bounds(r));
+                    } else {println!("settings display row kind={kind} rect={}",bounds(r));}
+                }
+                Hit::DisplayMonitor(id) => println!("settings display monitor id={id} rect={}",bounds(r)),
+                Hit::DisplaySelect(id) => println!("settings display select id={id} rect={}",bounds(r)),
                 Hit::Radio(action) => {
                     let index = match action {
                         RadioAction::Wifi(WifiAction::Join(key)) => self
@@ -613,12 +641,13 @@ impl App {
                         );
                     }
                 }
-                Hit::RadioDialogSubmit | Hit::RadioDialogCancel | Hit::RadioSecretField => {
+                Hit::RadioDialogSubmit | Hit::RadioDialogCancel | Hit::RadioSecretField | Hit::RadioRemember => {
                     println!(
                         "settings radio row kind={} rect={}",
                         match hit {
                             Hit::RadioDialogSubmit => "dialog-submit",
                             Hit::RadioDialogCancel => "dialog-cancel",
+                            Hit::RadioRemember => "remember-network",
                             _ => "secret-field",
                         },
                         bounds(r)
@@ -634,7 +663,6 @@ impl App {
                     action.field.name(),
                     bounds(r)
                 ),
-                Hit::Refresh => println!("settings refresh rect={}", bounds(r)),
                 Hit::Page(page) => {
                     println!("settings link page={} rect={}", page.name(), bounds(r))
                 }
@@ -909,6 +937,7 @@ impl App {
             control.loading(),
             control.has_snapshot(),
         );
+        let prior_trial=control.state().display.trial.as_ref().map(|t|t.token);
         let received = control.drain();
         control.flush();
         let expired = control.tick(Instant::now());
@@ -940,7 +969,16 @@ impl App {
             }
             if received || expired {
                 self.captured_radio = None;
+                self.captured_display = None;
+                if self.monitor_drag.as_ref().is_some_and(|d|control.state().display.trial.is_some()
+                    || control.state().display.catalog.as_ref().is_none_or(|c|!c.writable||c.topology!=d.topology||c.layout.is_none_or(|l|!display_arrangement::same_layout(l,d.original)))) {
+                    self.monitor_drag=None;
+                }
                 self.pressed = None;
+            }
+            let new_trial=control.state().display.trial.as_ref().map(|t|t.token);
+            if self.page == Page::Display && new_trial.is_some() && prior_trial != new_trial {
+                self.content_scroll=0.;
             }
             self.sync_radio_dialog();
             self.update_control_hardware();
@@ -978,6 +1016,8 @@ impl App {
     fn cancel_control_capture(&mut self, reason: &'static str) {
         let had = self.captured_control.take().is_some()
             | self.captured_radio.take().is_some()
+            | self.captured_display.take().is_some()
+            | self.monitor_drag.take().is_some()
             | self.keyboard_slider.take().is_some();
         let drag = self
             .control
@@ -993,6 +1033,8 @@ impl App {
     fn cancel_active_pointer(&mut self, reason: &'static str) {
         if self.captured_control.is_some()
             || self.captured_radio.is_some()
+            || self.captured_display.is_some()
+            || self.monitor_drag.is_some()
             || self.keyboard_slider.is_some()
         {
             self.cancel_control_capture(reason);
@@ -1024,6 +1066,69 @@ impl App {
         }) {
             self.radio_dialog = None;
         }
+    }
+    fn select_monitor(&mut self,id:u32) {
+        self.display_selected=Some(id);
+        self.dirty=true;self.layout_trace_dirty=true;
+    }
+    fn begin_monitor(&mut self,id:u32,point:(f64,f64)) {
+        self.cancel_control_capture("monitor-select");
+        self.select_monitor(id);
+        let Some(control)=self.control.as_ref() else{return;};
+        let Some(c)=control.state().display.catalog.as_ref().filter(|c|c.writable) else{return;};
+        let Some(l)=c.layout.filter(|l|l.extended) else{return;};
+        let Some(generation)=control.ready_generation() else{return;};
+        let (scale,_)=display_arrangement::diagram(c,l,self.layout().content_width());
+        if scale>0. {
+            self.monitor_drag=Some(MonitorDrag{id,start:point,scale,topology:c.topology,generation,original:l,proposed:None});
+        }
+    }
+    fn drag_monitor(&mut self,point:(f64,f64)) {
+        let Some(d)=self.monitor_drag.as_mut() else{return;};
+        let Some(c)=self.control.as_ref().and_then(|ctrl|ctrl.state().display.catalog.as_ref()) else{return;};
+        if c.topology!=d.topology || c.layout.is_none_or(|l|!display_arrangement::same_layout(l,d.original)) {self.monitor_drag=None;return;}
+        let dx=point.0-d.start.0;let dy=point.1-d.start.1;
+        if dx.abs()+dy.abs()<4. {d.proposed=None;}
+        else if let Some(p)=display_arrangement::placements(d.original).find(|p|p.config.output==d.id) {
+            let x=p.x+(dx/f64::from(d.scale)).round().clamp(-32768.,32768.) as i32;
+            let y=p.y+(dy/f64::from(d.scale)).round().clamp(-32768.,32768.) as i32;
+            d.proposed=display_arrangement::snap(c,d.original,d.id,x,y).filter(|l|*l!=d.original);
+        }
+        self.dirty=true;self.layout_trace_dirty=true;
+    }
+    fn finish_monitor(&mut self,point:(f64,f64))->bool {
+        if self.monitor_drag.is_none(){return false;}
+        self.drag_monitor(point);
+        if let Some(d)=self.monitor_drag.take(){
+            if let Some(layout)=d.proposed {
+                let request=veyra_ui::display_ipc::DisplayRequest::ApplyLayout{topology:d.topology,layout};
+                if let Some(control)=self.control.as_mut(){
+                    if let Some(generation)=control.display_ready_generation(request){
+                        // Identical catalog may be periodically re-published.
+                        // Recheck the actually presented generation and full baseline.
+                        if generation>=d.generation {control.commit_display(request,generation);}
+                    }
+                }
+            }
+        }
+        self.dirty=true;self.layout_trace_dirty=true;true
+    }
+    fn begin_display(&mut self,action: veyra_ui::display_ipc::DisplayRequest) {
+        self.cancel_control_capture("interaction-changed");
+        if self.radio_dialog.is_some() || self.desired_interest()!=Interest::Display {return;}
+        if let Some(control)=self.control.as_ref()
+            && let Some(generation)=control.display_ready_generation(action) {
+            self.captured_display=Some((action,generation));
+        }
+    }
+    fn release_display(&mut self,hit:Option<Hit>)->bool {
+        let Some((action,generation))=self.captured_display.take() else{return false;};
+        if hit != Some(Hit::Display(action)) || self.desired_interest()!=Interest::Display {return true;}
+        if self.control.as_mut().is_some_and(|c|c.commit_display(action,generation)) {
+            self.layout_trace_dirty=true;
+            self.dirty=true;
+        }
+        true
     }
     fn begin_radio(&mut self, action: RadioAction) {
         self.cancel_control_capture("interaction-changed");
@@ -1086,6 +1191,7 @@ impl App {
             if let Some(control) = self.control.as_mut() {
                 match dialog.purpose {
                     Purpose::Action(action) if accepted => {
+                        let action=dialog.submission_action(action);
                         let secret = dialog.take_secret();
                         control.commit_radio(action, true, secret, dialog.generation);
                     }
@@ -1109,6 +1215,12 @@ impl App {
         match event.keysym {
             Keysym::Escape => self.complete_dialog(false),
             Keysym::Return | Keysym::KP_Enter => self.complete_dialog(true),
+            Keysym::Tab|Keysym::ISO_Left_Tab if self.radio_dialog.as_ref().is_some_and(|d|d.view.remember.is_some())=>{
+                if let Some(d)=self.radio_dialog.as_mut(){d.remember_focus(!d.view.remember_focused);}
+            }
+            Keysym::space if self.radio_dialog.as_ref().is_some_and(|d|d.view.remember_focused)=>{
+                if let Some(d)=self.radio_dialog.as_mut(){d.toggle_remember();}
+            }
             Keysym::BackSpace => {
                 if let Some(dialog) = self.radio_dialog.as_mut() {
                     dialog.backspace();
@@ -2121,6 +2233,21 @@ impl KeyboardHandler for App {
         _: u32,
         event: KeyEvent,
     ) {
+        // Escape during a display trial is always a safe rollback request,
+        // not navigation or closing the window. If the generation changed,
+        // the compositor's autonomous timeout still restores the mode.
+        if self.page == Page::Display && event.keysym == Keysym::Escape
+            && let Some(token)=self.control_state().display.trial.as_ref().map(|t|t.token) {
+            let request=veyra_ui::display_ipc::DisplayRequest::Revert{token};
+            self.cancel_control_capture("display-escape");
+            if let Some(control)=self.control.as_mut()
+                && let Some(generation)=control.display_ready_generation(request)
+                && control.commit_display(request,generation) {
+                self.layout_trace_dirty=true;
+                self.dirty=true;
+            }
+            return;
+        }
         if self.radio_dialog.is_some() {
             self.dialog_key(event);
             return;
@@ -2253,6 +2380,7 @@ impl PointerHandler for App {
             match event.kind {
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
                     self.update_control_drag(event.position);
+                    self.drag_monitor(event.position);
                     if let (Some(Hit::Dock(old)), Some(Hit::Dock(new))) = (self.pressed, hit) {
                         if old.field == new.field && old.field.range().is_some() && old != new {
                             self.pressed = hit;
@@ -2282,6 +2410,11 @@ impl PointerHandler for App {
                     if let Some(Hit::Control(action)) = hit {
                         self.pressed = None;
                         self.begin_control(action);
+                    } else if let Some(Hit::DisplayMonitor(id))=hit {
+                        self.pressed=None;self.begin_monitor(id,event.position);
+                    } else if let Some(Hit::Display(action))=hit {
+                        self.pressed=None;
+                        self.begin_display(action);
                     } else if let Some(Hit::Radio(action)) = hit {
                         self.pressed = None;
                         self.begin_radio(action);
@@ -2302,7 +2435,7 @@ impl PointerHandler for App {
                     self.pressed = None;
                 }
                 PointerEventKind::Release { button: 0x110, .. } => {
-                    if self.release_radio(hit) || self.release_control(event.position, hit) {
+                    if self.finish_monitor(event.position) || self.release_display(hit) || self.release_radio(hit) || self.release_control(event.position, hit) {
                         self.pressed = None;
                         continue;
                     }
@@ -2316,15 +2449,22 @@ impl PointerHandler for App {
                         continue;
                     }
                     match hit {
+                        Some(Hit::DisplaySelect(id)) => self.select_monitor(id),
                         Some(Hit::Card(t)) => self.select(t),
                         Some(Hit::Page(page)) => self.open_page(page),
                         Some(Hit::Search) => self.focus_search(),
                         Some(Hit::Back) => self.history_step(false),
                         Some(Hit::Forward) => self.history_step(true),
-                        Some(Hit::Refresh) => self.refresh_current(),
                         Some(Hit::RadioDialogSubmit) => self.complete_dialog(true),
                         Some(Hit::RadioDialogCancel) => self.complete_dialog(false),
-                        Some(Hit::RadioSecretField) => {}
+                        Some(Hit::RadioSecretField) => {
+                            if let Some(d)=self.radio_dialog.as_mut(){d.remember_focus(false);}
+                            self.dirty=true;
+                        }
+                        Some(Hit::RadioRemember) => {
+                            if let Some(d)=self.radio_dialog.as_mut(){d.remember_focus(true);d.toggle_remember();}
+                            self.dirty=true;
+                        }
                         Some(Hit::BatteryPeriod(period)) => {
                             self.battery_period = period;
                             self.clamp_scroll();

@@ -1,5 +1,5 @@
 //! Wi-Fi status: V41 header and network row, with no fabricated controls or station metadata.
-use crate::status_popup_surface::{paint_status_popup_surface, status_popup_text_inks};
+use crate::status_popup_surface::{paint_status_popup_surface,status_popup_text_inks,DARK_MENU_RULE,DARK_MENU_RULE_ALPHA};
 use crate::{BarState, Layer, Layout, Rect, bar_wifi_bounds, svg_rect};
 use tiny_skia::{Color, FillRule, Paint, Transform};
 use veyra_ui::{Box2, Fonts, Icon, Painter, Pixmap, draw_icon_stretched, rgb};
@@ -104,7 +104,7 @@ pub fn render_wifi_popup(
     {
         let mut paint = Paint::default();
         paint.set_color(if dark {
-            Color::from_rgba8(224, 237, 255, 37)
+            {let [r,g,b]=rgb(DARK_MENU_RULE);Color::from_rgba8(r,g,b,DARK_MENU_RULE_ALPHA)}
         } else {
             Color::from_rgba8(50, 68, 88, 39)
         });

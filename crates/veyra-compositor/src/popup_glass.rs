@@ -34,9 +34,7 @@ const POWER_DIALOG_SIGMA: f32 = 8.5;
 // their existing V41 materials. Shared scene scratch is bounded/released.
 const CC_NATIVE_PAD: f64 = 172.;
 const CC_NATIVE_MAX_PIXELS: i32 = 1_650_000;
-const CC_NATIVE_SIGMA: f32 = 4.0;
-const CC_NATIVE_SHIFT: f32 = 48.0;
-const CC_NATIVE_BAND: f32 = 13.0;
+use veyra_shell::glass_material::{CC_NATIVE_SIGMA,CC_NATIVE_SHIFT,CC_NATIVE_BAND};
 
 fn dock_menu_optics(dark: bool) -> (f32, f32, f32) {
     if dark {

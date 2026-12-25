@@ -81,6 +81,7 @@ pub(super) fn initial(wifi: Option<bool>, bluetooth: Option<bool>) -> RadioSnaps
                 scan: wifi == Some(true),
                 join: wifi == Some(true),
                 disconnect: wifi == Some(true),
+                remember: false,
             },
         },
         bluetooth: BluetoothSnapshot {
@@ -157,8 +158,9 @@ pub(super) fn apply(
                 ));
             }
         }
-        RadioAction::Wifi(WifiAction::Join(key)) => {
+        RadioAction::Wifi(WifiAction::Join(key) | WifiAction::RememberJoin(key)) => {
             if key == NetworkKey(1003)
+                && !state.wifi.networks.as_ref().is_some_and(|rows|rows.iter().any(|row|row.key==key&&row.saved))
                 && !request
                     .secret
                     .as_ref()
@@ -171,6 +173,7 @@ pub(super) fn apply(
             if let Some(rows) = &mut state.wifi.networks {
                 for row in rows {
                     row.active = row.key == key;
+                    if row.active && matches!(request.action,RadioAction::Wifi(WifiAction::RememberJoin(_))) {row.saved=true;}
                 }
             }
         }
@@ -280,7 +283,7 @@ pub(super) fn apply(
 // execution. The old token is never applied or auto-retried.
 pub(super) fn replace_target(state: &mut RadioSnapshot, action: RadioAction) {
     match action {
-        RadioAction::Wifi(WifiAction::Join(key)) => {
+        RadioAction::Wifi(WifiAction::Join(key) | WifiAction::RememberJoin(key)) => {
             if let Some(row) = state
                 .wifi
                 .networks

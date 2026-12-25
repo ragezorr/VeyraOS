@@ -23,7 +23,7 @@ PAYLOAD = "Данные одноразового файла корзины\n".en
 OTHER_DATA = b"another fixture; never selected for trash"
 OCCUPIED = b"replacement file occupying original path; never overwrite"
 HOME = (80, 113)
-TRASH = (80, 301)
+TRASH = (80, 241)
 FOLDER = (242, 146)
 FIRST = (350, 146)
 SECOND = (457, 146)
@@ -78,6 +78,7 @@ def setup(stage, theme):
 
 def exercise(stage, theme, output):
     env, fixture, link, trash = setup(stage, theme)
+    env["VEYRA_WINDOW_MOTION_TRACE"] = "1"
     original = fixture / NAME
     expected = exact_file(original)
     other = exact_file(fixture / OTHER)
@@ -97,7 +98,8 @@ def exercise(stage, theme, output):
                     cwd=ROOT, env=env, stdout=log, stderr=log, text=True,
                 )
                 for token in ("VEYRA_WAYLAND_DISPLAY=", "desktop frame ready 1000x670",
-                              "ready=708x413", "client surface mapped 708x413"):
+                              "ready=708x413", "client surface mapped 708x413",
+                              "window motion settled kind=first-map"):
                     startup_wait(process, logfile, token, before.count(token)+1)
                 startup = logfile.read_text()[len(before):]
                 sock = Path(re.search(r"^VEYRA_WAYLAND_DISPLAY=(.+)$", startup, re.M)[1])
@@ -178,15 +180,17 @@ def exercise(stage, theme, output):
                 event(lambda: pointer.click(*TRASH), LIST + str(count))
 
             def safe_trash_blank(exercise_modes=False):
-                blank = menu(BLANK, "trash-blank-grid", 85)
+                blank = menu(BLANK, "trash-blank-grid", 116)
                 if exercise_modes:
                     grab("trash-empty-context")
                     for index, offset in enumerate((16, 38, 69)):
                         event(lambda: pointer.move(*action_point(blank, offset)), TRACE + f"hover={index}")
+                    # Empty Trash is genuinely disabled when no records exist.
+                    quiet(lambda: pointer.click(*action_point(blank, 100)), "files trash empty confirm", TRACE+"action=empty-trash", MUT)
                     event(lambda: pointer.click(*action_point(blank, 38)), "view=list")
-                    list_blank = menu(BLANK, "trash-blank-list", 85)
+                    list_blank = menu(BLANK, "trash-blank-list", 116)
                     event(lambda: pointer.click(*action_point(list_blank, 16)), "view=grid")
-                    search_blank = menu(BLANK, "trash-blank-grid", 85)
+                    search_blank = menu(BLANK, "trash-blank-grid", 116)
                     event(lambda: pointer.click(*action_point(search_blank, 69)), "search=active")
                     pointer.key("Escape")
                 else:
@@ -201,14 +205,15 @@ def exercise(stage, theme, output):
             # Inventory proves the symlink was not considered a regular visible file.
             event(lambda: pointer.click(*HOME), "nav depth=0 entries=3 unavailable=false")
             assert exact_file(original) == expected
-            folder_menu = menu(FOLDER, "folder", 107)
-            assert "hover=5" not in quiet(
-                lambda: pointer.move(*action_point(folder_menu, TRASH_Y)), TRACE + "action=trash"
-            )
-            # Escape if still open; a move outside Files is allowed to dismiss it.
+            folder_menu = menu(FOLDER, "folder", 206)
+            # Folder Trash is now actionable. Verify the real target hover,
+            # but do not mutate this older single-file fixture.
+            event(lambda: pointer.move(*action_point(folder_menu, 113)), TRACE + "hover=4")
+            assert exact_file(fixture / FOLDER_NAME / "child.txt") == folder_child
+            # Escape without selecting the action.
             if logfile.read_text().rfind(TRACE + "open=true") > logfile.read_text().rfind(TRACE + "open=false"):
                 close_menu()
-            blank_menu = menu(BLANK, "blank-grid", 160)
+            blank_menu = menu(BLANK, "blank-grid", 191)
             # This is Move here, not deletion; the empty clipboard is not actionable.
             quiet(lambda: pointer.click(*action_point(blank_menu, 144)), TRACE + "action=", MUT)
             close_menu()
@@ -219,7 +224,7 @@ def exercise(stage, theme, output):
                 event(lambda: pointer.click(*SECOND), COUNT + "2")
             finally:
                 pointer.hold_key("Control_L", 0)
-            group = menu(FIRST, "file", 151)
+            group = menu(FIRST, "file", 228)
             grab("trash-group-enabled")
             group_point = action_point(group, TRASH_Y)
             event(lambda: pointer.move(*group_point), TRACE + "hover=5")
@@ -228,7 +233,7 @@ def exercise(stage, theme, output):
             assert exact_file(original) == expected
             unchanged_other_data()
             no_trash_changed()
-            group = menu(FIRST, "file", 151)
+            group = menu(FIRST, "file", 228)
             event(lambda: pointer.click(*action_point(group, TRASH_Y)), "files batch trash confirmed=2 total=2 outcome=Trashed")
             assert not original.exists() and not (fixture / OTHER).exists()
             enter_trash(2)
@@ -251,7 +256,7 @@ def exercise(stage, theme, output):
                 event(lambda: pointer.click(*SECOND), COUNT + "2")
             finally:
                 pointer.hold_key("Control_L", 0)
-            group = menu(FIRST, "file", 151)
+            group = menu(FIRST, "file", 228)
             event(lambda: pointer.click(*action_point(group, TRASH_Y)), "files batch trash confirmed=2 total=2 outcome=Trashed")
             enter_trash(2)
             event(lambda: pointer.click(*TRASH_FIRST), COUNT + "1")
@@ -275,16 +280,16 @@ def exercise(stage, theme, output):
 
             # Single-file command is modal: Escape and outside never delete.
             event(lambda: pointer.click(*FIRST), COUNT + "1")
-            item = menu(FIRST, "file", 151)
+            item = menu(FIRST, "file", 228)
             grab("trash-command-idle")
             event(lambda: pointer.move(*action_point(item, TRASH_Y)), TRACE + "hover=5")
             grab("trash-command-hover")
             close_menu()
             assert exact_file(original) == expected
-            item = menu(FIRST, "file", 151)
+            item = menu(FIRST, "file", 228)
             quiet(lambda: pointer.click(49, 60), TRACE + "action=trash", MUT)
             assert process.poll() is None and exact_file(original) == expected
-            item = menu(FIRST, "file", 151)
+            item = menu(FIRST, "file", 228)
             pointer.move(*action_point(item, TRASH_Y))
             quiet(lambda: pointer.button(1), TRACE + "action=trash", MUT)
             assert exact_file(original) == expected

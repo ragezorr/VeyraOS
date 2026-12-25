@@ -114,7 +114,7 @@ def exercise(stage, theme, out):
                 trace_now = wait_log(proc, log, TRACE + "bounds ", previous + 1)
                 bounds = tuple(map(int, BOUNDS.findall(trace_now)[-1]))
                 x, y, w, h = bounds
-                assert (w, h) == (184, 107 if kind == "folder" else 160 if kind.startswith("blank") else 151), bounds
+                assert (w, h) == (184, 191 if kind.startswith("blank") else (228 if kind=="file" else 206)), bounds
                 assert 0 <= x < WINDOW[0] and 0 <= y < WINDOW[1], bounds
                 assert x + w <= WINDOW[0] and y + h <= WINDOW[1], (
                     "panel clipped by the Files viewport", bounds)

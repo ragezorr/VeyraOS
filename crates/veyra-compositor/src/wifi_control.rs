@@ -1,6 +1,7 @@
 //! Explicit, worker-only NetworkManager operations. Every public key is tied
 //! to the displayed daemon/device/AP/profile snapshot; no external commands,
-//! default-SSID guessing, secret lookup, persistent new profile, or idle scan.
+//! default-SSID guessing, secret lookup, or idle scan. Remembering a network
+//! requires the separately verified installed-native account and explicit consent.
 //! A service may still change its state between two D-Bus messages. Mutations
 //! target the verified unique daemon, device and AP and are read back, never
 //! retried or "rolled back" after an uncertain result.
@@ -172,6 +173,7 @@ impl Client<'_> {
                 "org.freedesktop.NetworkManager.wifi.scan" => p.scan = yes,
                 "org.freedesktop.NetworkManager.network-control" => p.control = yes,
                 "org.freedesktop.NetworkManager.settings.modify.system" => p.create = yes,
+                "org.freedesktop.NetworkManager.settings.modify.own" => p.create_own = yes,
                 _ => {}
             }
             complete(&mut m)?;
@@ -189,6 +191,7 @@ struct Permissions {
     scan: bool,
     control: bool,
     create: bool,
+    create_own: bool,
 }
 #[derive(Clone, PartialEq, Eq)]
 struct DeviceToken {
@@ -439,6 +442,8 @@ struct ProfileToken {
     hidden: bool,
     bssid: Option<Vec<u8>>,
     key_mgmt: Option<String>,
+    permissions: Vec<String>,
+    autoconnect: Option<bool>,
 }
 fn profile(c: &Client<'_>, path: String) -> io::Result<Option<ProfileToken>> {
     let mut value = ProfileToken {
@@ -449,6 +454,8 @@ fn profile(c: &Client<'_>, path: String) -> io::Result<Option<ProfileToken>> {
         hidden: false,
         bssid: None,
         key_mgmt: None,
+        permissions: Vec::new(),
+        autoconnect: None,
     };
     let (mut ty, mut wsec, mut enterprise) = (None, false, false);
     // GetSettings explicitly excludes NM secrets; never GetSecrets.
@@ -469,6 +476,14 @@ fn profile(c: &Client<'_>, path: String) -> io::Result<Option<ProfileToken>> {
             match (section.as_str(), key) {
                 ("connection", "type") => ty = Some(variant(m, "s", |m| m.read_str(64))?),
                 ("connection", "uuid") => value.uuid = variant(m, "s", |m| m.read_str(64))?,
+                ("connection", "autoconnect") => value.autoconnect = Some(variant(m, "b", Message::read_bool)?),
+                ("connection", "permissions") => value.permissions = variant(m,"as",|m|{
+                    enter(m,b'a',"s")?;
+                    let mut rows=Vec::new();
+                    while !m.end()? { require(rows.len()<32)?; rows.push(m.read_str(128)?); }
+                    m.exit()?;
+                    Ok(rows)
+                })?,
                 (WIRELESS_TYPE, "ssid") => value.ssid = variant(m, "ay", |m| m.read_bytes(32))?,
                 (WIRELESS_TYPE, "mode") => value.mode = Some(variant(m, "s", |m| m.read_str(32))?),
                 (WIRELESS_TYPE, "hidden") => value.hidden = variant(m, "b", Message::read_bool)?,
@@ -527,6 +542,7 @@ pub(crate) struct Reading {
     candidates: Vec<Candidate>,
     last_scan: Option<i64>,
     permissions: Permissions,
+    installed_user: Option<String>,
 }
 impl Reading {
     fn candidate(&self, key: NetworkKey) -> Option<&Candidate> {
@@ -541,7 +557,13 @@ impl Reading {
     }
 }
 
-fn read_on(bus: &Bus) -> io::Result<Reading> {
+fn installed_user(bus:&Bus,policy:Option<&crate::native_session::Policy>)->Option<String>{
+    let policy=policy.filter(|p|!p.live)?;
+    if crate::native_session::Policy::load().ok().flatten().as_ref()!=Some(policy)
+        || !crate::audio_brightness::active_local_session(bus) {return None;}
+    Some(policy.user.clone())
+}
+fn read_on(bus: &Bus, policy:Option<&crate::native_session::Policy>) -> io::Result<Reading> {
     let mut r = Reading::default();
     let Some(owner) = bus.owner(NM)? else {
         r.state.state = RadioState::ServiceUnavailable;
@@ -600,6 +622,8 @@ fn read_on(bus: &Bus) -> io::Result<Reading> {
     r.last_scan = last_scan;
     let permissions = c.permissions().unwrap_or_default();
     r.permissions = permissions;
+    r.installed_user=installed_user(bus,policy);
+    let scoped_create=permissions.create_own && r.installed_user.is_some();
     let operational = enabled
         && hardware
         && d.managed
@@ -615,6 +639,7 @@ fn read_on(bus: &Bus) -> io::Result<Reading> {
             && permissions.control
             && r.state.current.is_some()
             && link.connection != "/",
+        remember: operational && scoped_create && permissions.control,
     };
     if operational {
         // No profile ambiguity / malformed list is treated as known absence.
@@ -686,7 +711,7 @@ fn read_on(bus: &Bus) -> io::Result<Reading> {
                         && permissions.control
                         && profiles.is_some()
                         && !ambiguous
-                        && (saved.is_some() || permissions.create);
+                        && (saved.is_some() || permissions.create || scoped_create);
                     rows.push(WifiNetwork {
                         key: ap.token.key,
                         label: ap.label,
@@ -712,8 +737,8 @@ fn read_on(bus: &Bus) -> io::Result<Reading> {
     r.stamp = Some(stamp);
     Ok(r)
 }
-pub(crate) fn read() -> Reading {
-    Bus::open().and_then(|b| read_on(&b)).unwrap_or_default()
+pub(crate) fn read(policy:Option<&crate::native_session::Policy>) -> Reading {
+    Bus::open().and_then(|b| read_on(&b,policy)).unwrap_or_default()
 }
 
 fn permitted(
@@ -753,7 +778,8 @@ fn permitted(
                 && link.active()
                 && secret.is_none()
         }
-        WifiAction::Join(key) => {
+        WifiAction::Join(key) | WifiAction::RememberJoin(key) => {
+            let remember=matches!(action,WifiAction::RememberJoin(_));
             let (Some(before), Some(now)) = (old.candidate(key), fresh.candidate(key)) else {
                 return false;
             };
@@ -772,6 +798,11 @@ fn permitted(
             {
                 return false;
             }
+            if remember && (!confirmed || !a.capabilities.remember || !b.capabilities.remember
+                || old.installed_user.is_none() || old.installed_user!=fresh.installed_user
+                || !fresh.permissions.create_own || now.profile.is_some()) {return false;}
+            if now.profile.is_none() && !(fresh.permissions.create ||
+                (fresh.permissions.create_own && fresh.installed_user.is_some())) {return false;}
             if now.profile.is_some() || now.ap.security == Security::Open {
                 secret.is_none()
             } else {
@@ -811,17 +842,34 @@ fn add_connection(
     device: &str,
     ap: &ApToken,
     secret: Option<&Secret>,
+    user: Option<&str>,
+    remember: bool,
 ) -> io::Result<()> {
+    require(!remember || user.is_some())?;
     m.open(b'a', "{sa{sv}}")?;
     section(m, "connection", |m| {
-        field(m, "id", "s", |m| m.append_str("Veyra temporary Wi-Fi"))?;
+        field(m, "id", "s", |m| {
+            if remember {let (label,valid)=ssid_label(&ap.ssid);require(valid)?;m.append_str(&label)}
+            else {m.append_str("Veyra temporary Wi-Fi")}
+        })?;
         field(m, "type", "s", |m| m.append_str(WIRELESS_TYPE))?;
-        field(m, "autoconnect", "b", |m| m.append_bool(false))
+        field(m, "autoconnect", "b", |m| m.append_bool(remember))?;
+        if let Some(user)=user{
+            field(m,"permissions","as",|m|{
+                m.open(b'a',"s")?;
+                m.append_str(&format!("user:{user}:"))?;
+                m.close()
+            })?;
+        }
+        Ok(())
     })?;
     section(m, WIRELESS_TYPE, |m| {
         field(m, "ssid", "ay", |m| m.append_bytes(&ap.ssid))?;
         field(m, "mode", "s", |m| m.append_str("infrastructure"))?;
-        field(m, "bssid", "ay", |m| m.append_bytes(&ap.bssid))
+        // Initial activation always targets the exact selected AP. A saved
+        // SSID/security profile may roam normally on future reconnections.
+        if !remember {field(m,"bssid","ay",|m|m.append_bytes(&ap.bssid))?;}
+        Ok(())
     })?;
     if let Some(k) = ap.security.key_mgmt() {
         section(m, SECURITY_TYPE, |m| {
@@ -829,8 +877,8 @@ fn add_connection(
             field(m, "psk", "s", |m| {
                 m.append_secret(secret.ok_or_else(invalid)?.expose())
             })?;
-            // NM_SETTING_SECRET_FLAG_NOT_SAVED: don't write an agent secret.
-            field(m, "psk-flags", "u", |m| m.append_u32(2))?;
+            // NetworkManager owns the deliberately saved PSK (flag 0); volatile joins never save it.
+            field(m, "psk-flags", "u", |m| m.append_u32(if remember {0} else {2}))?;
             field(m, "proto", "as", |m| {
                 m.open(b'a', "s")?;
                 m.append_str("rsn")?;
@@ -848,7 +896,7 @@ fn add_connection(
     m.append_path(&ap.path)?;
     m.open(b'a', "{sv}")?;
     // NetworkManager discards this volatile in-memory profile on disconnect.
-    field(m, "persist", "s", |m| m.append_str("volatile"))?;
+    field(m, "persist", "s", |m| m.append_str(if remember {"disk"} else {"volatile"}))?;
     m.close()
 }
 fn wait_for(
@@ -886,11 +934,12 @@ fn apply_on(
     secret: Option<&Secret>,
     presented: &Reading,
     alive: &dyn Fn() -> bool,
+    policy:Option<&crate::native_session::Policy>,
 ) -> io::Result<bool> {
     if !alive() {
         return Ok(false);
     }
-    let fresh = read_on(bus)?;
+    let fresh = read_on(bus,policy)?;
     if !permitted(action, confirmed, secret, presented, &fresh) || !alive() {
         return Ok(false);
     }
@@ -944,6 +993,25 @@ fn apply_on(
                 }
             }
         }
+        if matches!(action,WifiAction::Join(_) | WifiAction::RememberJoin(_)) {
+            let key=match action{WifiAction::Join(k)|WifiAction::RememberJoin(k)=>k,_=>unreachable!()};
+            let selected=fresh.candidate(key).ok_or_else(invalid)?;
+            let ap=access_point(&c,selected.ap.path.clone())?;
+            require(ap.token==selected.ap && ap.last_seen.is_some_and(|v|v>=0))?;
+            if let Some(saved)=&selected.profile {
+                require(profile(&c,saved.path.clone())?.as_ref()==Some(saved))?;
+            } else {
+                let permissions=c.permissions()?;
+                // A trusted installed scope is revalidated immediately before
+                // any new user-owned profile (including volatile profiles).
+                if fresh.installed_user.is_some() && fresh.permissions.create_own {
+                    require(installed_user(bus,policy)==fresh.installed_user && permissions.create_own)?;
+                } else {
+                    require(!matches!(action,WifiAction::RememberJoin(_)) && permissions.create)?;
+                }
+                require(permissions.control)?;
+            }
+        }
         require(bus.owner(NM)?.as_ref() == Some(&stamp.owner) && alive())?;
         bus.call_message(&message, CALL_LIMIT)
     };
@@ -990,7 +1058,8 @@ fn apply_on(
                 Ok((actual == "/" && ap == "/").then_some(true))
             }))
         }
-        WifiAction::Join(key) => {
+        WifiAction::Join(key) | WifiAction::RememberJoin(key) => {
+            let remember=matches!(action,WifiAction::RememberJoin(_));
             let selected = fresh.candidate(key).ok_or_else(invalid)?;
             // Re-read exact AP identity and saved profile after the link and
             // before connection call. The SSID never acts as authority.
@@ -1005,7 +1074,7 @@ fn apply_on(
             if !profile_unchanged || !alive() {
                 return Ok(false);
             }
-            let target = if let Some(saved) = &selected.profile {
+            let (target, created) = if let Some(saved) = &selected.profile {
                 let mut reply = send(ROOT, NM, "ActivateConnection", &|m| {
                     m.append_path(&saved.path)?;
                     m.append_path(device)?;
@@ -1013,17 +1082,18 @@ fn apply_on(
                 })?;
                 let target = reply.read_path(PATH_LIMIT)?;
                 complete(&mut reply)?;
-                target
+                (target,None)
             } else {
                 let mut reply = send(ROOT, NM, "AddAndActivateConnection2", &|m| {
-                    add_connection(m, device, &selected.ap, secret)
+                    let user=fresh.installed_user.as_deref().filter(|_|fresh.permissions.create_own);
+                    add_connection(m, device, &selected.ap, secret,user,remember)
                 })?;
                 let new_profile = reply.read_path(PATH_LIMIT)?;
                 require(profile_path(&new_profile))?;
                 let target = reply.read_path(PATH_LIMIT)?;
                 reply.skip("a{sv}")?;
                 complete(&mut reply)?;
-                target
+                (target,Some(new_profile))
             };
             require(target != "/" && active_path(&target))?;
             Ok(wait_for(bus, stamp, Duration::from_secs(12), alive, |c| {
@@ -1043,10 +1113,19 @@ fn apply_on(
                 let actual_ap = c.get(device, WIRELESS, "ActiveAccessPoint", "o", |m| {
                     m.read_path(PATH_LIMIT)
                 })?;
-                Ok(Some(
-                    actual_ap == selected.ap.path
-                        && access_point(c, actual_ap)?.token == selected.ap,
-                ))
+                let matched=actual_ap==selected.ap.path && access_point(c,actual_ap)?.token==selected.ap;
+                if !matched{return Ok(Some(false));}
+                if remember {
+                    let path=created.as_ref().ok_or_else(invalid)?;
+                    let user=fresh.installed_user.as_ref().ok_or_else(invalid)?;
+                    let saved=profile(c,path.clone())?.ok_or_else(invalid)?;
+                    let unsaved=c.get(path,PROFILE,"Unsaved","b",Message::read_bool)?;
+                    return Ok(Some(!unsaved && compatible(&saved,&selected.ap)
+                        // NetworkManager may omit the documented default TRUE.
+                        && saved.autoconnect.unwrap_or(true)
+                        && saved.permissions==[format!("user:{user}:")]));
+                }
+                Ok(Some(true))
             }))
         }
     }
@@ -1057,9 +1136,10 @@ pub(crate) fn apply(
     secret: Option<&Secret>,
     presented: &Reading,
     alive: &dyn Fn() -> bool,
+    policy:Option<&crate::native_session::Policy>,
 ) -> bool {
     Bus::open()
-        .and_then(|b| apply_on(&b, action, confirmed, secret, presented, alive))
+        .and_then(|b| apply_on(&b, action, confirmed, secret, presented, alive,policy))
         .unwrap_or(false)
 }
 
@@ -1097,6 +1177,7 @@ mod tests {
                     scan: true,
                     join: true,
                     disconnect: false,
+                    remember: false,
                 },
             },
             stamp: Some(Stamp {
@@ -1124,7 +1205,9 @@ mod tests {
                 scan: true,
                 control: true,
                 create: true,
+                create_own: false,
             },
+            installed_user:None,
         }
     }
     #[test]
@@ -1217,6 +1300,8 @@ mod tests {
             hidden: false,
             bssid: None,
             key_mgmt: Some("wpa-psk".into()),
+            permissions:Vec::new(),
+            autoconnect:None,
         };
         assert!(compatible(&p, &old.candidates[0].ap));
         p.key_mgmt = Some("wpa-eap".into());
@@ -1256,6 +1341,79 @@ mod tests {
         assert!(bssid("ff:ff:ff:ff:ff:ff").is_none());
     }
     #[test]
+    fn remembered_join_requires_explicit_installed_own_scope_and_never_replaces_saved_profile(){
+        let mut trusted=reading();
+        trusted.installed_user=Some("fixture".into());
+        trusted.permissions.create=false;
+        trusted.permissions.create_own=true;
+        trusted.state.capabilities.remember=true;
+        let secret=Secret::new(b"fixture-password").unwrap();
+        let remembered=WifiAction::RememberJoin(NetworkKey(7));
+        assert!(!permitted(remembered,false,Some(&secret),&trusted,&trusted));
+        assert!(permitted(remembered,true,Some(&secret),&trusted,&trusted));
+        assert!(permitted(WifiAction::Join(NetworkKey(7)),false,Some(&secret),&trusted,&trusted));
+        for changed in {
+            let mut a=trusted.clone();a.installed_user=None;
+            let mut b=trusted.clone();b.installed_user=Some("different".into());
+            let mut c=trusted.clone();c.permissions.create_own=false;
+            let mut d=trusted.clone();d.state.capabilities.remember=false;
+            [a,b,c,d]
+        } {assert!(!permitted(remembered,true,Some(&secret),&trusted,&changed));}
+        assert!(!permitted(remembered,true,Some(&secret),&reading(),&reading()));
+        let mut saved=trusted.clone();
+        saved.candidates[0].profile=Some(ProfileToken{
+            path:"/org/freedesktop/NetworkManager/Settings/7".into(),uuid:"fixture".into(),
+            ssid:saved.candidates[0].ap.ssid.clone(),mode:None,hidden:false,bssid:None,
+            key_mgmt:Some("wpa-psk".into()),permissions:vec!["user:fixture:".into()],autoconnect:Some(true)
+        });
+        assert!(!permitted(remembered,true,None,&saved,&saved));
+        assert!(permitted(WifiAction::Join(NetworkKey(7)),false,None,&saved,&saved));
+    }
+
+    #[test]
+    fn remembered_profile_serialization_isolated(){
+        let (bus,_peer)=Bus::isolated().unwrap();
+        let old=reading();let ap=&old.candidates[0].ap;
+        let device=&old.device.as_ref().unwrap().path;
+        let pass=Secret::new(b"fixture-password").unwrap();
+        let mut m=bus.new_call(NM,ROOT,NM,"AddAndActivateConnection2").unwrap();
+        assert!(add_connection(&mut m,device,ap,Some(&pass),None,true).is_err());
+        for remember in [false,true]{
+            let mut m=bus.new_call(NM,ROOT,NM,"AddAndActivateConnection2").unwrap();
+            add_connection(&mut m,device,ap,Some(&pass),Some("fixture"),remember).unwrap();
+            m.seal_for_test().unwrap();
+            enter(&mut m,b'a',"{sa{sv}}").unwrap();
+            let(mut scoped,mut auto,mut flags,mut pinned)=(false,false,false,false);
+            while m.enter(b'e',"sa{sv}").unwrap(){
+                let section=m.read_str(128).unwrap();
+                properties(&mut m,|key,m|{
+                    match(section.as_str(),key){
+                        ("connection","permissions")=>{
+                            variant(m,"as",|m|{
+                                enter(m,b'a',"s")?;assert_eq!(m.read_str(128)?,"user:fixture:");
+                                complete(m)?;m.exit()
+                            })?;scoped=true;
+                        }
+                        ("connection","autoconnect")=>{assert_eq!(variant(m,"b",Message::read_bool)?,remember);auto=true;}
+                        (WIRELESS_TYPE,"bssid")=>{assert_eq!(variant(m,"ay",|m|m.read_bytes(6))?,ap.bssid);pinned=true;}
+                        (SECURITY_TYPE,"psk-flags")=>{assert_eq!(variant(m,"u",Message::read_u32)?,if remember{0}else{2});flags=true;}
+                        _=>m.skip("v")?,
+                    }Ok(())
+                }).unwrap();complete(&mut m).unwrap();m.exit().unwrap();
+            }
+            m.exit().unwrap();
+            assert!(scoped&&auto&&flags);assert_eq!(pinned,!remember);
+            assert_eq!(m.read_path(PATH_LIMIT).unwrap(),*device);
+            assert_eq!(m.read_path(PATH_LIMIT).unwrap(),ap.path);
+            properties(&mut m,|key,m|{
+                assert_eq!(key,"persist");
+                assert_eq!(variant(m,"s",|m|m.read_str(64))?,if remember{"disk"}else{"volatile"});
+                Ok(())
+            }).unwrap();complete(&mut m).unwrap();
+        }
+    }
+
+    #[test]
     fn native_volatile_profile_serialization_isolated() {
         let (bus, _peer) = Bus::isolated().unwrap();
         let old = reading();
@@ -1273,7 +1431,7 @@ mod tests {
             let mut m = bus
                 .new_call(NM, ROOT, NM, "AddAndActivateConnection2")
                 .unwrap();
-            add_connection(&mut m, device, &ap, supplied).unwrap();
+            add_connection(&mut m, device, &ap, supplied,None,false).unwrap();
             m.seal_for_test().unwrap();
             enter(&mut m, b'a', "{sa{sv}}").unwrap();
             let (
@@ -1351,7 +1509,7 @@ mod tests {
     #[test]
     #[ignore = "explicit redacted local getter probe, no mutations"]
     fn live_read_only_redacted() {
-        let r = read();
+        let r = read(None);
         eprintln!(
             "wifi state {:?}, enabled {:?}, cached rows {:?}, current present {}, capabilities {:?}",
             r.state.state,

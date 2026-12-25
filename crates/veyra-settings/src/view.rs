@@ -150,10 +150,13 @@ pub enum Hit {
     Search,
     Back,
     Forward,
-    Refresh,
     Control(ControlHit),
     SoundDirection(DeviceDirection),
     Radio(RadioAction),
+    Display(veyra_ui::display_ipc::DisplayRequest),
+    DisplayMonitor(u32),
+    DisplaySelect(u32),
+    RadioRemember,
     RadioDialogSubmit,
     RadioDialogCancel,
     RadioSecretField,
@@ -473,6 +476,7 @@ impl Layout {
             NotificationsGeometry::new(self.w, self.h, self.rail, scroll)
         }
     }
+    pub fn content_width(&self)->f32 {self.body.w}
     pub fn content_scroll_limit(&self, scene: &Scene<'_>) -> f32 {
         match scene.page {
             Page::Appearance => (self.group.h + 57. - self.body.h).max(0.),
@@ -515,8 +519,8 @@ impl Layout {
                     Hit::Control(_)
                         | Hit::SoundDirection(_)
                         | Hit::Radio(_)
+                        | Hit::Display(_) | Hit::DisplayMonitor(_) | Hit::DisplaySelect(_)
                         | Hit::BatteryPeriod(_)
-                        | Hit::Refresh
                         | Hit::Page(_)
                         | Hit::Dock(_)
                         | Hit::Keyboard(_)
@@ -677,6 +681,8 @@ impl Layout {
 }
 
 pub struct Scene<'a> {
+    pub display_selected:Option<u32>,
+    pub display_preview:Option<veyra_ui::display_ipc::DisplayLayout>,
     pub panel: Option<&'a Panel>,
     pub dock: dock_view::Panel,
     pub keyboard: keyboard_view::Panel,
@@ -1611,6 +1617,7 @@ mod tests {
     static TEST_CONTROL: std::sync::OnceLock<ControlState> = std::sync::OnceLock::new();
     fn scene(snapshot: &SystemSnapshot, page: Page) -> Scene<'_> {
         Scene {
+            display_selected:None,display_preview:None,
             panel: None,
             dock: Default::default(),
             keyboard: Default::default(),
@@ -1804,7 +1811,7 @@ mod tests {
             code: None,
             confirm_label: Some("Отключить"),
             cancel_label: "Отмена",
-            can_submit: true,
+            can_submit: true,remember:None,remember_focused:false,
         };
         scene.radio_dialog = Some(&dialog);
         assert!(layout.hit_with_scene((20., 152.), &scene).is_none());

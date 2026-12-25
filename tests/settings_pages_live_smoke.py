@@ -447,19 +447,14 @@ def full(t,theme):
     assert s.latest_page()==("sound",3,0) and not PAGE.search(s.trace()[at:])
     s.navigate("battery",snap="battery")
     assert s.read_only("battery")
-    # Actual refresh button is a getter only: one additional typed probe,
-    # same page, unchanged final rendered values and private appearance file.
-    # Battery history now occupies the original refresh coordinates.
-    # Scroll to the actual visible getter geometry; no guessed clicks.
-    at=len(s.trace())
+    # The developer refresh button is gone from all pages. Manual F5 remains
+    # an optional getter, alongside page-entry and active-page refreshes.
     s.scroll("content",1,40)
-    refresh=s.wait(lambda:next((m for m in re.finditer(r"settings refresh rect="+RECT,s.trace()[at:]) if float(m[4])>=24),None),
-                   "actual refresh button is not visible at bottom")
-    hit=box(refresh.groups())
+    assert "settings refresh rect=" not in s.trace()
     before=s.raw((242,53,522,537))
     theme_bytes=(t.catalog/"appearance").read_bytes()
     at=len(s.trace())
-    s.click(center(hit))
+    t.ptr.key("F5")
     generation=s.ready_data("battery",at)
     assert generation is not None
     s.settle()
@@ -520,7 +515,7 @@ def full(t,theme):
     assert Path(f"/proc/{s.pid}").exists()
     return {"fullFixtureAllNativePages":True,"searchHiddenEmptyAndKeyboard":True,
             "navigationHistoryAndBranch":True,"crossRowReleaseNoMisroute":True,
-            "readOnlyControlsDoNotWrite":True,"explicitRefreshOneGetter":True,
+            "readOnlyControlsDoNotWrite":True,"noRefreshButton":True,"keyboardRefreshOneGetter":True,
             "appearanceThemePrivateWrites":True,
             "notificationsExistingOverview":True,"idleWifi":idle_wifi,
             "nativeWindow":list(s.size),"samePid":s.pid,"captureHashes":s.capture_hashes}

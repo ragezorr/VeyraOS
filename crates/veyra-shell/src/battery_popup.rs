@@ -86,7 +86,7 @@ pub fn render_battery_popup(
         (percent_x - 17., pos + 20.5),
         scale,
         battery,
-        rgb(if dark { 0xd0d4de } else { 0x58626a }),
+        if dark { sub } else { rgb(0x58626a) },
     );
     p.text(&percent, percent_x, pos + 25., 13., false, sub);
     let source = match data.source {

@@ -41,7 +41,7 @@ jobs:
       - name: Full offline wizard from actual hybrid USB ISO
         shell: bash
         run: |
-          python tests/native_drm_vm_smoke.py --iso target/ci-live-artifact/veyraos-live-0.1.0-install.2-x86_64.iso --ovmf-code /usr/share/OVMF/OVMF_CODE_4M.fd --ovmf-vars /usr/share/OVMF/OVMF_VARS_4M.fd --out target/ci-real-install --memory 4096 --require-glass --cursor-qa --install-qa
+          python tests/native_drm_vm_smoke.py --iso target/ci-live-artifact/veyraos-live-0.1.0-install.2-x86_64.iso --ovmf-code /usr/share/OVMF/OVMF_CODE_4M.fd --ovmf-vars /usr/share/OVMF/OVMF_VARS_4M.fd --out target/ci-real-install --memory 4096 --require-glass --cursor-qa --install-qa --legacy-install2
           qemu-img check target/ci-real-install/new-target.qcow2
           ffmpeg -hide_banner -loglevel error -i target/ci-real-install/08-installed.ppm target/ci-real-install/installed.png
       - name: Boot same disk twice without USB and run actual terminal

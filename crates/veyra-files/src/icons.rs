@@ -7,7 +7,7 @@ use tiny_skia::{
 };
 use veyra_ui::{
     Box2, ChromePalette, Painter,
-    file_art::{self, FileArt},
+    file_art::{self, FileArt, FolderRole},
 };
 
 use super::{rounded_distance, shadow_coverage};
@@ -77,6 +77,7 @@ pub(crate) struct EntryArtwork {
     legacy: Art,
     themed: Option<FileArt>,
     kind: FileArt,
+    volume: Option<bool>,
 }
 impl EntryArtwork {
     pub(crate) fn legacy(name: &str, folder: bool) -> Self {
@@ -84,6 +85,7 @@ impl EntryArtwork {
             legacy: Art::for_entry(name, folder),
             themed: None,
             kind: file_art::classify(OsStr::new(name), folder, false, None),
+            volume: None,
         }
     }
     pub(crate) fn observed(
@@ -111,13 +113,15 @@ impl EntryArtwork {
         enabled: bool,
     ) -> Self {
         let mut result = Self::legacy(display, folder);
-        result.kind = file_art::classify(name, folder, executable, None);
+        // Preserve the exact observed folder role independently of the
+        // optional external theme. Never decorate an arbitrary basename.
+        result.kind = if folder {
+            FileArt::Folder(path.map_or(FolderRole::Generic, file_art::native_known_folder_role))
+        } else {
+            file_art::classify(name, false, executable, None)
+        };
         if enabled {
-            result.themed = Some(if folder {
-                file_art::classify(name, true, executable, path)
-            } else {
-                result.kind
-            });
+            result.themed = Some(result.kind);
         }
         result
     }
@@ -146,8 +150,13 @@ impl EntryArtwork {
             FileArt::DiskImage => "Образ диска",
         }
     }
+    pub(crate) fn volume(mounted: bool) -> Self {
+        let mut art = Self::legacy("volume", false);
+        art.volume = Some(mounted);
+        art
+    }
     pub(crate) fn label(self) -> &'static str {
-        Self::label_for(self.kind)
+        if self.volume.is_some() { "Накопитель" } else { Self::label_for(self.kind) }
     }
 }
 pub(crate) fn try_themed(
@@ -157,10 +166,30 @@ pub(crate) fn try_themed(
     scale: u32,
     dark: bool,
 ) -> bool {
+    if let FileArt::Folder(role) = art.kind {
+        if native_role_symbol(role) {
+            role_folder(p, b, role, scale);
+            return true;
+        }
+    }
     art.themed
         .is_some_and(|art| file_art::paint_file_art(p.pixmap_mut(), b, scale, dark, art))
 }
 pub(crate) fn file(p: &mut Painter<'_>, b: Box2, art: EntryArtwork, scale: u32, dark: bool) {
+    if let Some(mounted) = art.volume {
+        // Files-only drive glyph: silver enclosure, darker lower face,
+        // separator and green status light. No shared Dock assets changed.
+        use veyra_ui::rgb;
+        let w = b.w.min(b.h * 1.25) * 0.86;
+        let h = w * 0.69;
+        let x = b.x + (b.w - w) * 0.5;
+        let y = b.y + (b.h - h) * 0.5;
+        p.fill(Box2::at(x, y, w, h), w * 0.09, rgb(if dark { 0x5e6268 } else { 0x9299a3 }));
+        p.fill(Box2::at(x + w*0.035, y + h*0.035, w*0.93, h*0.65), w*0.07, rgb(if dark { 0xadb2b9 } else { 0xe5e8ec }));
+        p.fill(Box2::at(x + w*0.04, y + h*0.71, w*0.92, h*0.23), w*0.035, rgb(if dark { 0x777d85 } else { 0xc6ccd3 }));
+        p.fill(Box2::at(x+w*0.76,y+h*0.78,w*0.08,h*0.078), w*0.035, rgb(if mounted { 0x27ad64 } else { 0x7b8289 }));
+        return;
+    }
     if !try_themed(p, b, art, scale, dark) {
         legacy_file(p, b, art.legacy, scale);
     }
@@ -311,6 +340,117 @@ fn folder(p: &mut Pixmap, t: Transform) {
         true,
         t,
     );
+}
+
+fn native_role_symbol(role: FolderRole) -> bool {
+    matches!(role, FolderRole::Home | FolderRole::Desktop | FolderRole::Documents
+        | FolderRole::Downloads | FolderRole::Pictures | FolderRole::Music
+        | FolderRole::Videos | FolderRole::PublicShare | FolderRole::Templates)
+}
+
+/// An original, Files-local family of engraved role symbols on the approved
+/// blue folder material. Shapes describe the actual XDG role, not brand art.
+fn role_symbol(role: FolderRole) -> Option<Path> {
+    if !native_role_symbol(role) { return None; }
+    let s = match role {
+        FolderRole::Home => path(|b| {
+            b.move_to(21., 36.); b.line_to(32., 27.); b.line_to(43., 36.);
+            b.move_to(24., 35.); b.line_to(24., 47.); b.line_to(29., 47.);
+            b.line_to(29., 40.); b.line_to(35., 40.); b.line_to(35., 47.);
+            b.line_to(40., 47.); b.line_to(40., 35.);
+        }),
+        FolderRole::Desktop => path(|b| {
+            b.move_to(21., 30.); b.line_to(43., 30.); b.line_to(43., 43.);
+            b.line_to(21., 43.); b.close();
+            b.move_to(32., 43.); b.line_to(32., 47.);
+            b.move_to(27., 47.); b.line_to(37., 47.);
+            b.move_to(22.5, 33.5); b.line_to(41.5, 33.5);
+        }),
+        FolderRole::Documents => path(|b| {
+            b.move_to(24., 28.); b.line_to(34., 28.); b.line_to(40., 34.);
+            b.line_to(40., 47.); b.line_to(24., 47.); b.close();
+            b.move_to(34., 28.); b.line_to(34., 34.); b.line_to(40., 34.);
+            for y in [38., 42.] { b.move_to(28., y); b.line_to(36., y); }
+        }),
+        FolderRole::Downloads => path(|b| {
+            b.move_to(32., 27.); b.line_to(32., 41.);
+            b.move_to(25.5, 35.); b.line_to(32., 41.5); b.line_to(38.5, 35.);
+            b.move_to(22., 42.); b.line_to(22., 47.); b.line_to(42., 47.); b.line_to(42., 42.);
+        }),
+        FolderRole::Pictures => path(|b| {
+            b.move_to(20., 29.); b.line_to(44., 29.); b.line_to(44., 47.);
+            b.line_to(20., 47.); b.close();
+            b.push_circle(37.5, 34.5, 2.5);
+            b.move_to(21., 44.); b.line_to(28., 36.); b.line_to(34.5, 43.);
+            b.line_to(39., 39.); b.line_to(43., 44.);
+        }),
+        FolderRole::Music => path(|b| {
+            b.move_to(28., 42.); b.line_to(28., 30.); b.line_to(40., 27.5);
+            b.line_to(40., 39.5); b.move_to(28., 34.5); b.line_to(40., 32.);
+            b.push_circle(25., 43.5, 3.);
+            b.push_circle(37., 41., 3.);
+        }),
+        FolderRole::Videos => path(|b| {
+            b.move_to(20., 29.); b.line_to(44., 29.); b.line_to(44., 47.);
+            b.line_to(20., 47.); b.close();
+            b.move_to(25., 29.); b.line_to(25., 47.);
+            b.move_to(39., 29.); b.line_to(39., 47.);
+            for y in [35., 41.] { b.move_to(20., y); b.line_to(25., y);
+                b.move_to(39., y); b.line_to(44., y); }
+            b.move_to(30., 34.); b.line_to(35.5, 38.); b.line_to(30., 42.); b.close();
+        }),
+        FolderRole::PublicShare => path(|b| {
+            b.push_circle(32., 31.5, 3.5);
+            b.move_to(24., 40.); b.cubic_to(25., 36., 39., 36., 40., 40.);
+            b.line_to(40., 44.); b.line_to(24., 44.); b.close();
+            b.move_to(18.5, 34.); b.line_to(22., 34.);
+            b.move_to(20.25, 32.25); b.line_to(20.25, 35.75);
+            b.move_to(42., 34.); b.line_to(45.5, 34.);
+            b.move_to(43.75, 32.25); b.line_to(43.75, 35.75);
+        }),
+        FolderRole::Templates => path(|b| {
+            b.move_to(22., 29.); b.line_to(42., 29.); b.line_to(42., 47.);
+            b.line_to(22., 47.); b.close();
+            b.move_to(22., 35.5); b.line_to(42., 35.5);
+            b.move_to(31., 35.5); b.line_to(31., 47.);
+        }),
+        _ => return None,
+    };
+    Some(s)
+}
+
+type RoleArtCache = HashMap<(FolderRole, u32, u32), Pixmap>;
+thread_local! {
+    static ROLE_CACHE: RefCell<RoleArtCache> = RefCell::new(HashMap::new());
+}
+
+fn role_folder(p: &mut Painter<'_>, b: Box2, role: FolderRole, scale: u32) {
+    let w = (b.w * scale as f32).round() as u32;
+    let h = (b.h * scale as f32).round() as u32;
+    if w == 0 || h == 0 { return; }
+    ROLE_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() > 100 { cache.clear(); }
+        let icon = cache.entry((role, w, h)).or_insert_with(|| {
+            let mut px = Pixmap::new(w, h).expect("bounded Files role icon size");
+            let k = (w as f32 / 64.).min(h as f32 / 56.);
+            let t = Transform::from_row(k, 0., 0., k,
+                (w as f32 - 64. * k) * 0.5, (h as f32 - 56. * k) * 0.5);
+            folder(&mut px, t);
+            if let Some(symbol) = role_symbol(role) {
+                // A bright lower edge and a restrained blue recess. Both
+                // widths scale with the artwork so the role survives 2× and
+                // the modest list-view icon without a thick black outline.
+                stroke(&mut px, &symbol, rgba(0xade8ff, 154), 1.85, true,
+                    t.pre_translate(0., 0.75));
+                stroke(&mut px, &symbol, rgba(0x156b9c, 150), 1.55, true, t);
+            }
+            px
+        });
+        p.pixmap_mut().draw_pixmap(
+            (b.x * scale as f32).round() as i32, (b.y * scale as f32).round() as i32,
+            icon.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+    });
 }
 
 fn sheet(p: &mut Pixmap, t: Transform, archive: bool) {
@@ -508,7 +648,7 @@ pub fn toolbar_divider(p: &mut Painter<'_>, x: f32, y: f32, color: u32, alpha: u
 #[derive(Clone, Copy)]
 pub enum ToolbarCapsule {
     Buttons,
-    Search { focused: bool },
+    Search { focused: bool, expansion: f32 },
 }
 
 fn capsule_distance(r: Box2, x: f32, y: f32) -> f32 {
@@ -565,36 +705,163 @@ fn toolbar_depth(pix: &mut Pixmap, r: Box2, color: [u8; 3], alpha: f32, inset: b
     }
 }
 
+/// Render the optical surface from a bounded snapshot of the pane immediately
+/// beneath this pill. The capsule is a shallow convex lens: only its rounded
+/// shoulder bends the image, while the central area retains the blurred pane.
+/// This uses the local, already blurred toolbar pixels, not desktop wallpaper,
+/// and never samples the sidebar or previously drawn neighbouring controls.
+fn toolbar_lens(pix: &mut Pixmap, r: Box2, dark: bool, scale: u32) -> bool {
+    let k = scale as f32;
+    let stride = pix.width() as usize;
+    let x0 = (r.x * k).floor().max(0.) as usize;
+    let y0 = (r.y * k).floor().max(0.) as usize;
+    let x1 = ((r.x + r.w) * k).ceil().max(0.) as usize;
+    let y1 = ((r.y + r.h) * k).ceil().max(0.) as usize;
+    let x1 = x1.min(stride);
+    let y1 = y1.min(pix.height() as usize);
+    let w = x1.saturating_sub(x0);
+    let h = y1.saturating_sub(y0);
+    // A pathological window size must not incur an unbounded lens allocation.
+    if w == 0 || h == 0 || w.saturating_mul(h) > 400_000 || scale == 0 {
+        return false;
+    }
+    let mut source = Vec::with_capacity(w * h * 4);
+    for py in y0..y1 {
+        source.extend_from_slice(&pix.data()[(py * stride + x0) * 4..(py * stride + x1) * 4]);
+    }
+    // Bilinear sampling in physical-pixel coordinates prevents the edge warp
+    // picking up staircase artifacts at either 1x or 2x. Sampling inward and
+    // clamping to the saved rectangle keeps this effect independent of order.
+    let sample = |sx: f32, sy: f32| -> [f32; 4] {
+        let sx = sx.clamp(0., (w - 1) as f32);
+        let sy = sy.clamp(0., (h - 1) as f32);
+        let ix = sx as usize;
+        let iy = sy as usize;
+        let nx = (ix + 1).min(w - 1);
+        let ny = (iy + 1).min(h - 1);
+        let a = sx - ix as f32;
+        let b = sy - iy as f32;
+        let offset = |x, y| (y * w + x) * 4;
+        std::array::from_fn(|c| {
+            let top = f32::from(source[offset(ix, iy) + c]) * (1. - a)
+                + f32::from(source[offset(nx, iy) + c]) * a;
+            let bottom = f32::from(source[offset(ix, ny) + c]) * (1. - a)
+                + f32::from(source[offset(nx, ny) + c]) * a;
+            top * (1. - b) + bottom * b
+        })
+    };
+    let cx = r.x + 0.5 * r.w;
+    let cy = r.y + 0.5 * r.h;
+    let radius = 0.5 * r.w.min(r.h);
+    let hx = (0.5 * r.w - radius).max(0.);
+    let hy = (0.5 * r.h - radius).max(0.);
+    let shoulder = (radius * 0.34).clamp(1., 6.);
+    let pixels = pix.data_mut();
+    for py in y0..y1 {
+        let y = (py as f32 + 0.5) / k;
+        let v = ((y - r.y) / r.h).clamp(0., 1.);
+        for px in x0..x1 {
+            let x = (px as f32 + 0.5) / k;
+            let dx = x - cx;
+            let dy = y - cy;
+            let nx = dx - dx.clamp(-hx, hx);
+            let ny = dy - dy.clamp(-hy, hy);
+            let length = nx.hypot(ny);
+            let depth = radius - length;
+            let coverage = (0.5 + depth * k).clamp(0., 1.);
+            if coverage == 0. {
+                continue;
+            }
+            // Smoothstep shoulder response falls all the way to zero in the
+            // central area. Maximum travel is expressed in logical pixels.
+            let u = (1. - depth / shoulder).clamp(0., 1.);
+            let edge = u * u * (3. - 2. * u);
+            let (nx, ny) = if length > 0.001 {
+                (nx / length, ny / length)
+            } else {
+                (0., 0.)
+            };
+            let bend = edge * shoulder * 0.82 * k;
+            let local_x = px - x0;
+            let local_y = py - y0;
+            let local = (local_y * w + local_x) * 4;
+            let refracted = if bend > 0.005 {
+                sample(local_x as f32 - nx * bend, local_y as f32 - ny * bend)
+            } else {
+                std::array::from_fn(|c| f32::from(source[local + c]))
+            };
+            // Upper and left shoulder catches light, lower shoulder gently
+            // darkens. Keep the coloured image legible rather than coating
+            // the entire capsule with a nearly opaque static gradient.
+            let light = (-0.25 * nx - 0.75 * ny).clamp(0., 1.);
+            let shade = (0.22 * nx + 0.78 * ny).clamp(0., 1.);
+            // Measured light reference: slightly shaded upper interior,
+            // nearly white lower interior; no broad dark bevel. Keep dark
+            // glass similarly restrained instead of a metallic gradient.
+            let tint = if dark { 0.079 - 0.018 * v } else { 0.34 - 0.10 * v };
+            let specular = edge * light * if dark { 0.105 } else { 0.15 };
+            let tint_luma = if dark { 255. } else { 241. + 14. * v };
+            let attenuation = 1. - edge * shade * if dark { 0.022 } else { 0.014 };
+            let dst = (py * stride + px) * 4;
+            for c in 0..4 {
+                // Source-over coat in premultiplied RGBA. Opaque toolbar
+                // pixels remain opaque; partially covered edges stay valid.
+                let lens = if c == 3 {
+                    let coated = refracted[c] * (1. - tint) + 255. * tint;
+                    coated * (1. - specular) + 255. * specular
+                } else {
+                    let coated = refracted[c] * (1. - tint) + tint_luma * tint;
+                    (coated * (1. - specular) + 255. * specular) * attenuation
+                };
+                pixels[dst + c] = (lens * coverage
+                    + f32::from(pixels[dst + c]) * (1. - coverage))
+                    .round() as u8;
+            }
+        }
+    }
+    true
+}
+
 pub fn toolbar_capsule(p: &mut Painter<'_>, r: Box2, kind: ToolbarCapsule, dark: bool, scale: u32) {
     if r.w <= 2. || r.h <= 2. {
         return;
     }
     let tf = Transform::from_scale(scale as f32, scale as f32);
     let pix = p.pixmap_mut();
-    let inset = matches!(kind, ToolbarCapsule::Search { .. }) && !dark;
-    let (shadow, alpha) = if dark {
-        ([2, 3, 7], 0.125)
-    } else {
-        ([22, 27, 37], 0.063)
+    let (focused, expansion)=match kind {
+        ToolbarCapsule::Buttons=>(false,0.),
+        ToolbarCapsule::Search{focused,expansion}=>(focused,expansion.clamp(0.,1.)),
     };
-    if !inset {
-        toolbar_depth(pix, r, shadow, alpha, false, scale);
-    }
-    let shape = rounded(r.x, r.y, r.w, r.h, 999.);
-    if dark {
-        gradient(pix, &shape, &[(0., 0xffffff, 36), (1., 0xffffff, 19)], tf);
+    // Dark mode retains its original outside shadow in both states.
+    let inset_weight=if dark {0.}else{expansion};
+    let (shadow, alpha) = if dark {
+        ([2, 3, 7], 0.09)
     } else {
-        gradient(pix, &shape, &[(0., 0xffffff, 209), (1., 0xf7f7f9, 156)], tf);
+        ([22, 27, 37], 0.035)
+    };
+    if inset_weight < 1. {
+        toolbar_depth(pix, r, shadow, alpha*(1.-inset_weight), false, scale);
     }
-    if inset {
-        toolbar_depth(pix, r.inset(1.), shadow, alpha, true, scale);
+    if !toolbar_lens(pix, r, dark, scale) {
+        // Cheap bounded fallback for a pathological dimension; normal Files
+        // windows always use the sampled optical surface.
+        let shape = rounded(r.x, r.y, r.w, r.h, 999.);
+        if dark {
+            gradient(pix, &shape, &[(0., 0xffffff, 20), (1., 0xffffff, 16)], tf);
+        } else {
+            gradient(pix, &shape, &[(0., 0xf1f1f1, 87), (1., 0xffffff, 61)], tf);
+        }
     }
-    let rim = if !dark && matches!(kind, ToolbarCapsule::Search { focused: true }) {
-        rgba(0x1675dc, 255)
-    } else if dark {
-        rgba(0xffffff, 25)
+    if inset_weight > 0. {
+        toolbar_depth(pix, r.inset(1.), shadow, alpha*inset_weight, true, scale);
+    }
+    let rim = if dark {
+        rgba(0xffffff, 17)
+    } else if focused {
+        let lerp=|a:f32,b:f32|(a+(b-a)*expansion).round() as u8;
+        tiny_skia::Color::from_rgba8(lerp(47.,22.),lerp(48.,117.),lerp(57.,220.),lerp(10.,255.))
     } else {
-        rgba(0x2f3039, 21)
+        rgba(0x2f3039, 10)
     };
     let inside = rounded(r.x + 0.5, r.y + 0.5, r.w - 1., r.h - 1., 999.);
     stroke(pix, &inside, rim, 1., false, tf);
@@ -691,6 +958,41 @@ pub fn capsule(p: &mut Painter<'_>, r: Box2, dark: bool, scale: u32) {
 mod tests {
     use super::*;
     #[test]
+    fn toolbar_capsule_refracts_real_backdrop_at_both_dprs() {
+        let fonts = veyra_ui::Fonts::load().unwrap();
+        let r = Box2::at(10., 12., 84., 34.);
+        for scale in [1, 2] {
+            for dark in [false, true] {
+                let render = |with_stripe| {
+                    let mut p = Painter::new(110, 60, scale, &fonts).unwrap();
+                    let base = if dark { 34 } else { 224 };
+                    p.pixmap_mut().fill(Color::from_rgba8(base, base, base, 255));
+                    if with_stripe {
+                        p.fill(Box2::at(18., 16., 68., 3.), 0., [4, 45, 240]);
+                    }
+                    toolbar_capsule(&mut p, r, ToolbarCapsule::Buttons, dark, scale);
+                    p.finish()
+                };
+                let neutral = render(false);
+                let coloured = render(true);
+                let pixel = |p: &Pixmap, x, y| p.pixel(x * scale, y * scale).unwrap();
+                // The blue stripe exists only at y=16..19 before painting.
+                // Its influence at y=13..15 proves non-local lens sampling,
+                // not a white gradient or simple per-pixel alpha blend.
+                assert!((13..16).any(|y| {
+                    let a = pixel(&neutral, 50, y);
+                    let b = pixel(&coloured, 50, y);
+                    b.blue().saturating_sub(b.red()) > a.blue().saturating_sub(a.red()) + 12
+                }), "no lens refraction at {scale}x dark={dark}");
+                assert_eq!(pixel(&neutral, 50, 30), pixel(&coloured, 50, 30));
+                assert_eq!(pixel(&neutral, 5, 30), pixel(&coloured, 5, 30));
+                assert!(coloured.data().chunks_exact(4).all(|p| p[3] == 255));
+                assert_eq!(coloured.data(), render(true).data(), "unstable lens");
+            }
+        }
+    }
+
+    #[test]
     fn shared_category_uses_raw_name_observed_kind_not_display_or_arbitrary_role() {
         use std::os::unix::ffi::OsStrExt;
         use veyra_ui::file_art::FolderRole;
@@ -750,6 +1052,29 @@ mod tests {
         let raw = OsStr::from_bytes(b"invalid\xff.pdf");
         let art = EntryArtwork::classified("invalid…", raw, false, false, None, true);
         assert_eq!(art.themed, Some(FileArt::Pdf));
+    }
+    #[test]
+    fn native_known_roles_have_distinct_blue_folder_symbols_at_both_scales() {
+        use std::collections::HashSet;
+        let fonts = veyra_ui::Fonts::load().unwrap();
+        for scale in [1, 2] {
+            let bounds = Box2::at(5., 5., 90., 77.);
+            let mut seen = HashSet::new();
+            let mut generic = Painter::new(100, 87, scale, &fonts).unwrap();
+            legacy_file(&mut generic, bounds, Art::Folder, scale);
+            let generic = generic.finish().data().to_vec();
+            for role in [FolderRole::Home, FolderRole::Desktop, FolderRole::Documents,
+                FolderRole::Downloads, FolderRole::Pictures, FolderRole::Music,
+                FolderRole::Videos, FolderRole::PublicShare, FolderRole::Templates] {
+                let mut p = Painter::new(100, 87, scale, &fonts).unwrap();
+                role_folder(&mut p, bounds, role, scale);
+                let pixels = p.finish().data().to_vec();
+                assert_ne!(pixels, generic);
+                // Only engraving changes: transparent silhouette is the same.
+                assert!(pixels.chunks_exact(4).zip(generic.chunks_exact(4)).all(|(a,b)| a[3] == b[3]));
+                assert!(seen.insert(pixels), "duplicate role {role:?}");
+            }
+        }
     }
     #[test]
     fn disabled_pack_preserves_exact_old_icon_pixels_in_both_themes_and_scales() {

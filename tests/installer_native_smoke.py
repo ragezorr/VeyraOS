@@ -122,11 +122,13 @@ def run(theme,s,out,animate=False,no_password=False):
                 click(370,270);blocked("live USB may not be selected")
                 click(560,270);blocked("mounted disk may not be selected")
                 click(175,270);goto("Account",enter);snap("05-account-empty")
-                click(340,218);chord(ptr,"a");keys(ptr,"root");blocked("reserved username")
+                click(340,214);chord(ptr,"a");keys(ptr,"root");blocked("reserved username")
                 chord(ptr,"a");keys(ptr,"tester")
                 if not no_password:
-                    click(400,312);keys(ptr,"abcde12345");snap("05-password-medium")
+                    click(400,288);keys(ptr,"abcde12345");snap("05-password-medium")
                     chord(ptr,"a");keys(ptr,"x");snap("05-password-weak")
+                    blocked("password mismatch blocks next")
+                    click(400,324);keys(ptr,"x");snap("05-password-confirmed")
                 # Empty and one-character passwords both allowed.
                 goto("Review",enter);snap("06-review")
                 blocked("explicit image confirmation required")

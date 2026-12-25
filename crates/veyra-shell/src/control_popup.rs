@@ -5,6 +5,11 @@ use tiny_skia::{Color, FillRule, Paint, Path, PixmapPaint, Transform};
 use veyra_ui::{Box2, Fonts, Icon, Painter, Pixmap, TextWeight, draw_icon, rgb};
 #[path = "control_popup_glyphs.rs"]
 mod glyphs;
+pub(super) fn paint_secure_keyboard(pix:&mut veyra_ui::Pixmap,bounds:veyra_ui::Box2,scale:u32){
+    if !glyphs::draw(pix,veyra_ui::Icon::InputSource,bounds,[255,255,255,255],scale){
+        veyra_ui::icons::draw_icon(pix,veyra_ui::Icon::Keyboard,bounds,[255,255,255,255],scale);
+    }
+}
 
 const TOP: i32 = 33;
 const MARGIN: u32 = 6;
@@ -201,6 +206,8 @@ pub struct ControlPopupData {
     pub slider_hover: [u8; 2],
     // Immutable visual reference capture only. It never controls a service.
     pub preview: bool,
+    /// True only for the direct DRM desktop; no development view-only label.
+    pub native_session: bool,
 }
 
 impl ControlPopupData {
@@ -554,7 +561,7 @@ fn slider_detail(data: ControlPopupData, kind: ControlKind) -> Option<&'static s
         return Some("Недоступно");
     }
     if !data.supports_write(kind) {
-        return Some("Просмотр");
+        return Some(if data.native_session { "Недоступно" } else { "Просмотр" });
     }
     None
 }
@@ -819,8 +826,8 @@ fn radio_status(
         return ("Применение…", None);
     }
     match value {
-        Some(true) => ("Вкл.", (!data.supports_write(kind)).then_some("Просмотр")),
-        Some(false) => ("Выкл.", (!data.supports_write(kind)).then_some("Просмотр")),
+        Some(true) => ("Вкл.", (!data.supports_write(kind) && !data.native_session).then_some("Просмотр")),
+        Some(false) => ("Выкл.", (!data.supports_write(kind) && !data.native_session).then_some("Просмотр")),
         None => ("Недоступно", None),
     }
 }
@@ -1656,6 +1663,11 @@ mod tests {
         assert_eq!(slider_detail(data, ControlKind::Volume), None);
         data.write_mask = ControlKind::Brightness.bit();
         assert_eq!(slider_detail(data, ControlKind::Volume), Some("Просмотр"));
+        data.native_session = true;
+        assert_eq!(slider_detail(data, ControlKind::Volume), Some("Недоступно"));
+        assert!(!data.can_write(ControlKind::Volume));
+        assert_eq!(slider_detail(data, ControlKind::Brightness), None);
+        assert_eq!(radio_status(data, ControlKind::Wifi, Some(true)), ("Вкл.", None));
         data.volume = None;
         assert_eq!(slider_detail(data, ControlKind::Volume), Some("Недоступно"));
     }

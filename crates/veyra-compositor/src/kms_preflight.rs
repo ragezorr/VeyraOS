@@ -146,6 +146,31 @@ fn report(sysfs: &Path, dev: &Path, mut out: impl io::Write) -> io::Result<()> {
     )
 }
 
+/// Read-only host connector names and dimensions; no refresh rates, no
+/// assertion that a physical output belongs to nested Veyra, no device open.
+pub(crate) fn display_inventory()->Option<veyra_ui::display_ipc::DisplayCatalog>{
+    use veyra_ui::display_ipc::*;
+    let cards=inventory(Path::new("/sys/class/drm"),Path::new("/dev/dri")).ok()?;
+    let mut heads=Vec::new();
+    for card in &cards {
+        for c in &card.connectors {
+            if !is_candidate(c)||heads.len()>=MAX_HEADS{continue;}
+            let mut modes=Vec::new();
+            for name in c.modes.as_ref().ok()?.iter().take(MAX_MODES){
+                let Some((w,h))=name.split_once('x')else{continue;};
+                let (Ok(width),Ok(height))=(w.parse::<u16>(),h.parse::<u16>())else{continue;};
+                if width==0||height==0{continue;}
+                modes.push(DisplayMode{id:(modes.len()+1)as u32,width,height,refresh_mhz:0,preferred:false});
+            }
+            let label=format!("{} {}",card.name,c.name);
+            if label.len()>MAX_LABEL||label.chars().any(char::is_control){continue;}
+            heads.push(DisplayHead{id:heads.len()as u32+1,label,primary:false,active:false,modes,current:None});
+        }
+    }
+    if heads.is_empty(){return None;}
+    let catalog=DisplayCatalog{topology:1,heads,current:None,writable:false,extended:false,layout:None};
+    catalog.valid().then_some(catalog)
+}
 pub fn run() -> io::Result<()> {
     report(
         Path::new("/sys/class/drm"),

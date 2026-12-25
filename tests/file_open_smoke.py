@@ -13,6 +13,7 @@ import zipfile
 from desktop_smoke import wait_log
 from file_context_smoke import PARK, panel_box, rmb, tree_snapshot
 from file_menu_smoke import ROOT, prepare, wait_frame
+from file_trash_smoke import startup_wait
 from files_smoke import fixture_png
 from nested_smoke import Pointer
 from notes_smoke import chord, keys
@@ -83,6 +84,7 @@ def disposable_associations(stage, env):
 
 def work(stage, theme, output):
     env=prepare(stage,theme)
+    env["VEYRA_WINDOW_MOTION_TRACE"]="1"
     calls, associations=disposable_associations(stage,env)
     initial_mimeapps=associations.read_bytes()
     root=stage/"fixture"
@@ -103,7 +105,8 @@ def work(stage, theme, output):
                            cwd=ROOT,env=env,stdout=target,stderr=target,text=True)
         ptr=None
         try:
-            wait_log(proc,log,"ready=708x413")
+            startup_wait(proc,log,"client surface mapped 708x413")
+            startup_wait(proc,log,"window motion settled kind=first-map")
             ptr=Pointer()
             ptr.focus_outer()
 

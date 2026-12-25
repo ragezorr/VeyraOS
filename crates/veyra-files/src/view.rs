@@ -15,10 +15,11 @@ use veyra_ui::{
 #[path = "icons.rs"]
 mod icons;
 use crate::{
-    model::{AncestorColumn, SortKey, SortSpec},
+    model::{AncestorColumn, GroupKey, GroupSection, SortKey, SortSpec},
     preview::PreviewContent,
 };
 pub(crate) use icons::EntryArtwork;
+pub use crate::sidebar_state::Section as SidebarSection;
 use icons::{ToolbarCapsule, finder_toolbar as toolbar_glyph};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,18 +36,32 @@ pub enum Sidebar {
     Desktop,
     Documents,
     Downloads,
+    Locations,
     Trash,
 }
-const SIDES: [Sidebar; 5] = [
+const SIDES: [Sidebar; 6] = [
     Sidebar::Home,
     Sidebar::Desktop,
     Sidebar::Documents,
     Sidebar::Downloads,
+    Sidebar::Locations,
     Sidebar::Trash,
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hit {
+    Storage(crate::storage::Action),
+    CrossCopy,
+    CrossPaste,
+    Tab(u64),
+    CloseTab(u64),
+    NewTab,
+    Favorite(usize),
+    ManageFavorites,
+    TagCollection(u8),
+    SmartFolder(usize),
+    ManageSmartFolders,
+    SidebarSection(SidebarSection),
     Chrome(ChromeHit),
     Sidebar(Sidebar),
     Entry(usize),
@@ -54,6 +69,9 @@ pub enum Hit {
     Column,
     Gallery,
     Sort(SortKey),
+    Group(GroupKey),
+    ToolbarSort,
+    ToolbarTags,
     Back,
     Forward,
     Grid,
@@ -85,6 +103,7 @@ pub enum Panel<'a> {
     Preview(EntryView<'a>),
     Details(EntryView<'a>),
     More,
+    Sort,
 }
 #[derive(Clone, Copy)]
 pub struct FooterStatus<'a> {
@@ -155,10 +174,48 @@ pub struct ViewState<'a> {
     pub open_status: Option<FooterStatus<'a>>,
     pub group_copy: Option<GroupCopyView<'a>>,
 }
+#[derive(Clone,Debug)]
+struct PositionedGroup {
+    start:usize,
+    end:usize,
+    label:String,
+    // Scroll-axis coordinates at scroll zero. Group headers have their own
+    // geometry and never occupy a fake entry slot.
+    header:f32,
+    items:f32,
+    content_end:f32,
+    boundary:f32,
+}
+
 pub struct Layout {
     w: u32,
     h: u32,
     rail: f32,
+    storage_enabled: bool,
+    storage_unavailable: bool,
+    storage_actions: Vec<crate::storage::Action>,
+    storage_busy: bool,
+    storage_copy: bool,
+    storage_paste: bool,
+    favorites_enabled:bool,
+    favorites:Vec<(String,bool)>,
+    tags:Vec<(usize,Vec<u32>)>,
+    tag_section:bool,
+    smart_section:bool,
+    smart_names:Vec<String>,
+    sidebar_scroll:f32,
+    sidebar_requested_scroll:f32,
+    sidebar_interactive:bool,
+    sidebar_collapsed:u8,
+    sidebar_indicator:u8,
+    virtual_sidebar_selection:Option<Hit>,
+    collection_status:Option<String>,
+    tabs: Vec<(u64, String, bool)>,
+    tab_height: f32,
+    requested_scroll: f32,
+    search_motion: f32,
+    toolbar_sort_open: bool,
+    toolbar_tags_enabled: bool,
     style: ViewStyle,
     total: usize,
     scroll: f32,
@@ -173,6 +230,8 @@ pub struct Layout {
     path_h: f32,
     max_scroll: f32,
     sort: SortSpec,
+    group: GroupKey,
+    groups: Vec<PositionedGroup>,
     preview_position: Option<(usize, usize)>,
     video_playing: bool,
     video_muted: bool,
@@ -200,6 +259,8 @@ impl Layout {
                     (4., 62., 72., 3., 3., 62.)
                 } else if w <= 700 {
                     (8., 74., 85., 5., 5., 67.)
+                } else if w >= 900 {
+                    (16., 118., 122., 14., 10., 69.)
                 } else {
                     (13., 94., 105., 8., 6., 67.)
                 };
@@ -229,7 +290,8 @@ impl Layout {
         let content_h = body_y + nrows as f32 * (row_h + gap) - if nrows > 0 { gap } else { 0. }
             + if style == ViewStyle::Grid { 16. } else { 11. };
         let max_scroll = if style == ViewStyle::Gallery {
-            (2. * left + total as f32 * (cell_w + col_gap) - col_gap - (w as f32 - rail)).max(0.)
+            (2. * left + total as f32 * (cell_w + col_gap) - col_gap
+                - (w as f32 - rail - Self::gallery_info_width(w, h, rail))).max(0.)
         } else {
             (content_h - body_end).max(0.)
         };
@@ -237,6 +299,23 @@ impl Layout {
             w,
             h,
             rail,
+            storage_enabled: false,
+            storage_unavailable: false,
+            storage_actions: Vec::new(),
+            storage_busy: false,
+            storage_copy: false,
+            storage_paste: false,
+            favorites_enabled:false,
+            favorites:Vec::new(),
+            tags:Vec::new(),
+            tag_section:false,smart_section:false,smart_names:Vec::new(),sidebar_scroll:0.,
+            sidebar_requested_scroll:0.,sidebar_interactive:false,sidebar_collapsed:0,sidebar_indicator:0,virtual_sidebar_selection:None,collection_status:None,
+            tabs: Vec::new(),
+            tab_height: 0.,
+            requested_scroll: scroll,
+            search_motion: 0.,
+            toolbar_sort_open: false,
+            toolbar_tags_enabled: false,
             style,
             total,
             scroll: if scroll.is_finite() {
@@ -255,6 +334,8 @@ impl Layout {
             path_h,
             max_scroll,
             sort: SortSpec::default(),
+            group: GroupKey::None,
+            groups: Vec::new(),
             preview_position: None,
             video_playing: false,
             video_muted: false,
@@ -266,6 +347,217 @@ impl Layout {
             current: None,
         }
         .with_ancestors(Vec::new())
+    }
+
+    #[cfg(test)]
+    pub fn with_search_expanded(self, expanded: bool) -> Self {
+        self.with_search_motion(if expanded {1.} else {0.})
+    }
+
+    pub fn with_search_motion(mut self, fraction: f32) -> Self {
+        self.search_motion = if fraction.is_finite() {fraction.clamp(0.,1.)} else {0.};
+        self
+    }
+
+    pub fn with_toolbar_features(mut self, sort_open: bool, tags_enabled: bool) -> Self {
+        self.toolbar_sort_open = sort_open;
+        self.toolbar_tags_enabled = tags_enabled;
+        self
+    }
+
+    pub fn with_storage(mut self, enabled: bool, unavailable: bool) -> Self {
+        self.storage_enabled = enabled;
+        self.storage_unavailable = unavailable;
+        self
+    }
+
+    pub fn with_storage_actions(mut self, actions: Vec<crate::storage::Action>, busy: bool) -> Self {
+        self.storage_actions = actions;
+        self.storage_busy = busy;
+        self
+    }
+    pub fn with_cross_controls(mut self, copy: bool, paste: bool) -> Self {
+        self.storage_copy = copy;
+        self.storage_paste = paste;
+        self
+    }
+    pub fn with_organizer(mut self,enabled:bool,favorites:Vec<(String,bool)>,tags:Vec<(usize,Vec<u32>)>)->Self{
+        self.favorites_enabled=enabled;self.favorites=favorites;self.tags=tags;self
+    }
+    pub fn with_sidebar_sections(mut self,tag_section:bool,smart_section:bool,smart_names:Vec<String>,scroll:f32)->Self{
+        self.tag_section=tag_section;self.smart_section=smart_section;self.smart_names=smart_names;
+        self.sidebar_requested_scroll=if scroll.is_finite(){scroll.max(0.)}else{0.};
+        self.sidebar_scroll=self.sidebar_requested_scroll.clamp(0.,self.sidebar_max_scroll());
+        self
+    }
+    /// Session state is separate from the disposable Layout built each frame.
+    pub fn with_sidebar_state(mut self,collapsed:u8,indicator:u8)->Self {
+        self.sidebar_interactive=true;
+        self.sidebar_collapsed=collapsed;
+        self.sidebar_indicator=indicator;
+        self.sidebar_scroll=self.sidebar_requested_scroll.clamp(0.,self.sidebar_max_scroll());
+        self
+    }
+    pub fn with_virtual_sidebar_selection(mut self,selection:Option<Hit>)->Self{
+        self.virtual_sidebar_selection=selection.filter(|hit|matches!(hit,Hit::TagCollection(_)|Hit::SmartFolder(_)));
+        self
+    }
+    pub fn with_collection_status(mut self,status:Option<String>)->Self{
+        self.collection_status=status;self
+    }
+    fn virtual_location(&self)->bool{self.virtual_sidebar_selection.is_some()||self.collection_status.is_some()}
+    fn extended_sidebar(&self)->bool{self.sidebar_interactive||self.tag_section||self.smart_section||(self.favorites_enabled&&!self.favorites.is_empty())}
+    fn collapsed(&self,section:SidebarSection)->bool{self.sidebar_collapsed&section.bit()!=0}
+    fn sidebar_clip(&self,r:Box2)->Option<Box2>{
+        if !self.extended_sidebar(){return Some(r);}
+        let y=r.y.max(HEADER_HEIGHT);
+        let bottom=(r.y+r.h).min(self.h as f32-4.);
+        (bottom>y).then(||Box2::at(r.x,y,r.w,bottom-y))
+    }
+    fn sidebar_row_visible(&self,r:Box2)->bool{self.sidebar_clip(r).is_some()}
+    /// One native-style Favorites section: built-in shortcuts, custom
+    /// pinned folders and saved searches. No secondary headings/managers.
+    fn favorite_top(&self)->f32{167.}
+    fn pinned_count(&self)->usize{
+        if self.favorites_enabled&&!self.collapsed(SidebarSection::Favorites){self.favorites.len()}else{0}
+    }
+    fn smart_top(&self)->f32{self.favorite_top()+24.*self.pinned_count() as f32}
+    fn smart_count(&self)->usize{
+        if self.smart_section&&!self.collapsed(SidebarSection::Favorites){self.smart_names.len()}else{0}
+    }
+    fn locations_top(&self)->f32{
+        let base=if self.collapsed(SidebarSection::Favorites){94.}
+            else if self.extended_sidebar(){194.}
+            else if self.storage_enabled{194_f32.min((self.h as f32-59.).max(170.))}
+            else{194_f32.min((self.h as f32-33.).max(170.))};
+        base+24.*(self.pinned_count()+self.smart_count()) as f32
+    }
+    fn tag_count(&self)->usize{
+        if self.tag_section&&!self.collapsed(SidebarSection::Tags){7}else{0}
+    }
+    fn locations_end(&self)->f32{
+        self.locations_top()+if self.collapsed(SidebarSection::Locations){0.}
+            else if self.storage_enabled{51.}else{26.}
+    }
+    fn tag_top(&self)->f32{self.locations_end()+27.}
+    pub fn sidebar_max_scroll(&self)->f32{
+        if !self.extended_sidebar(){return 0.;}
+        let end=if self.tag_section{self.tag_top()+24.*self.tag_count() as f32}else{self.locations_end()};
+        (end+8.-self.h as f32).max(0.)
+    }
+    pub fn sidebar_contains(&self,point:(f64,f64))->bool{
+        point.0>=0.&&point.0<f64::from(self.rail)&&point.1>=f64::from(HEADER_HEIGHT)&&point.1<f64::from(self.h.saturating_sub(4))
+    }
+    pub fn sidebar_scroll(&self)->f32{self.sidebar_scroll}
+    fn section_headers(&self)->Vec<(SidebarSection,&'static str,Box2)>{
+        let row=|top:f32| Box2::at(8.,top-20.-self.sidebar_scroll,self.rail-16.,19.);
+        let mut headers=vec![(SidebarSection::Favorites,"Избранное",row(67.)),
+            (SidebarSection::Locations,"Расположение",row(self.locations_top()))];
+        if self.tag_section{headers.push((SidebarSection::Tags,"Теги",row(self.tag_top())));}
+        headers.retain(|(_,_,r)|self.sidebar_row_visible(*r));
+        headers
+    }
+    fn section_slots(&self)->Vec<(Hit,Box2)>{
+        let mut rows=Vec::new();
+        for i in 0..self.tag_count(){rows.push((Hit::TagCollection(i as u8),Box2::at(8.,self.tag_top()+i as f32*24.-self.sidebar_scroll,self.rail-16.,23.)));}
+        for i in 0..self.smart_count(){
+            rows.push((Hit::SmartFolder(i),Box2::at(8.,self.smart_top()+i as f32*24.-self.sidebar_scroll,self.rail-16.,23.)));
+        }
+        rows.into_iter().filter(|(_,r)|self.sidebar_row_visible(*r)).collect()
+    }
+    pub fn favorite_drop_at(&self,point:(f64,f64))->Option<(usize,Box2)>{
+        if !self.favorites_enabled||self.collapsed(SidebarSection::Favorites)||!self.sidebar_contains(point){return None;}
+        let top=self.favorite_top()-self.sidebar_scroll;
+        let max=self.favorites.len();
+        let y=point.1 as f32;
+        // A gap is tied to a visible exact row, not to an off-screen target.
+        // The zero-pin case retains the free insertion gap just below the
+        // built-in shortcuts. Do not consume any Locations row or its header.
+        if y<top-1.||y>=top+24.*max as f32+7.{return None;}
+        let gap=((y-top+12.)/24.).floor().max(0.) as usize;
+        let gap=gap.min(max);
+        let line_y=top+24.*gap as f32-1.;
+        let r=Box2::at(10.,line_y,self.rail-20.,2.);
+        self.sidebar_clip(r).map(|r|(gap,r))
+    }
+    pub fn paint_favorite_drop(&self,image:&mut Pixmap,gap:usize,scale:u32){
+        if gap>self.favorites.len()||self.collapsed(SidebarSection::Favorites){return;}
+        let y=self.favorite_top()-self.sidebar_scroll+24.*gap as f32-1.;
+        let Some(r)=self.sidebar_clip(Box2::at(10.,y,self.rail-20.,2.)) else{return;};
+        let k=scale as f32;
+        if let Some(rect)=tiny_skia::Rect::from_xywh(r.x*k,r.y*k,r.w*k,r.h*k){
+            let mut paint=tiny_skia::Paint::default();paint.set_color_rgba8(43,117,239,255);
+            image.fill_rect(rect,&paint,tiny_skia::Transform::identity(),None);
+        }
+    }
+    fn favorite_slots(&self)->Vec<(Hit,Box2)>{
+        let top=self.favorite_top()-self.sidebar_scroll;
+        (0..self.pinned_count()).map(|i|(Hit::Favorite(i),
+            Box2::at(8.,top+24.*i as f32,self.rail-16.,23.)))
+            .filter(|(_,r)|self.sidebar_row_visible(*r)).collect()
+    }
+    fn storage_buttons(&self) -> Vec<(Hit, Box2)> {
+        let gap = 6.;
+        let mut hits: Vec<_> = self.storage_actions.iter().map(|action| Hit::Storage(*action)).collect();
+        if self.storage_copy { hits.push(Hit::CrossCopy); }
+        if self.storage_paste { hits.push(Hit::CrossPaste); }
+        let count = hits.len();
+        let w = if count == 0 { 96. } else {
+            ((self.w as f32 - self.rail - 20. - gap * count as f32) / count as f32).clamp(64., 96.)
+        };
+        let left = self.w as f32 - 9. - count as f32 * (w + gap) + gap;
+        hits.into_iter().enumerate().map(|(i, hit)| {
+            (hit, Box2::at(left + i as f32 * (w + gap), self.h as f32 - 31., w, 24.))
+        }).collect()
+    }
+    /// Genuine live tab identities supplied by the App. A single tab
+    /// does not move the existing content. No action is inferred from titles.
+    pub fn with_tabs(mut self, tabs: Vec<(u64, String, bool)>) -> Self {
+        let old = self.tab_height;
+        self.tab_height = if tabs.len() > 1 { 28. } else { 0. };
+        self.tabs = tabs;
+        let delta = self.tab_height - old;
+        if self.style != ViewStyle::Gallery {
+            self.body_y += delta;
+            self.max_scroll = (self.body_y
+                + self.total.div_ceil(self.columns) as f32 * (self.row_h + self.gap)
+                - if self.total > 0 { self.gap } else { 0. }
+                + if self.style == ViewStyle::Grid { 16. } else { 11. }
+                - self.body_end).max(0.);
+        } else {
+            self.body_y = (self.body_end - 81.).max(self.content_top());
+        }
+        if let Some(mut box_) = self.preview_box {
+            box_.y += delta;
+            box_.h = (self.body_end - box_.y).max(0.);
+            self.preview_box = Some(box_);
+        }
+        self.scroll = if self.requested_scroll.is_finite() {
+            self.requested_scroll.clamp(0., self.max_scroll)
+        } else { 0. };
+        self
+    }
+    fn content_top(&self) -> f32 { HEADER_HEIGHT + self.tab_height }
+
+    /// Visible slice contains the selected tab, even with narrow windows.
+    /// Ctrl+Tab / Ctrl+Shift+Tab can reach tabs outside the visible slice.
+    fn tab_slots(&self) -> Vec<(usize, Box2, Box2)> {
+        if self.tab_height == 0. { return Vec::new(); }
+        let usable = (self.w as f32 - self.rail - 38.).max(1.);
+        let count = self.tabs.len().min((usable / 65.).floor().max(1.) as usize);
+        let active = self.tabs.iter().position(|t| t.2).unwrap_or(0);
+        let from = active.saturating_sub(count / 2).min(self.tabs.len() - count);
+        let step = usable / count as f32;
+        (from..from + count).map(|idx| {
+            let rect = Box2::at(self.rail + 5. + (idx - from) as f32 * step,
+                HEADER_HEIGHT + 3., (step - 2.).max(1.), self.tab_height - 6.);
+            let close = Box2::at(rect.x + 3., rect.y + 3., 15., (rect.h - 6.).max(1.));
+            (idx, rect, close)
+        }).collect()
+    }
+    fn new_tab_button(&self) -> Option<Box2> {
+        (self.tab_height > 0.).then(|| Box2::at(self.w as f32 - 31.,
+            HEADER_HEIGHT + 3., 25., self.tab_height - 6.))
     }
 
     pub fn with_current(mut self, index: Option<usize>) -> Self {
@@ -297,20 +589,35 @@ impl Layout {
         self.preview_box = has_preview.then(|| {
             Box2::at(
                 x,
-                HEADER_HEIGHT,
+                self.content_top(),
                 (self.w as f32 - x).max(0.),
-                (self.body_end - HEADER_HEIGHT).max(0.),
+                (self.body_end - self.content_top()).max(0.),
             )
         });
         self
     }
 
+    fn gallery_info_width(w: u32, h: u32, rail: f32) -> f32 {
+        let pane = w as f32 - rail;
+        if pane >= 530. && h >= 330 {
+            (pane * 0.235).clamp(148., 205.)
+        } else { 0. }
+    }
+    fn gallery_right(&self) -> f32 {
+        self.w as f32 - Self::gallery_info_width(self.w, self.h, self.rail)
+    }
+    fn gallery_info(&self) -> Option<Box2> {
+        let width = Self::gallery_info_width(self.w, self.h, self.rail);
+        (width > 0.).then(|| Box2::at(self.w as f32 - width, self.content_top(),
+            width, (self.body_end - self.content_top()).max(0.)))
+    }
     fn gallery_stage(&self) -> Box2 {
         Box2::at(
             self.rail + 10.,
-            HEADER_HEIGHT + 9.,
-            (self.w as f32 - self.rail - 20.).max(1.),
-            (self.body_y - HEADER_HEIGHT - 37.).max(1.),
+            self.content_top() + 9.,
+            (self.gallery_right() - self.rail - 20.).max(1.),
+            (self.body_y - self.content_top() - self.group_band()
+                - if self.gallery_info().is_some() { 18. } else { 37. }).max(1.),
         )
     }
 
@@ -322,7 +629,7 @@ impl Layout {
             .filter_map(move |(i, _)| {
                 let r = Box2::at(
                     self.rail + col as f32 * self.column_width + 4.,
-                    81. + 25. * i as f32,
+                    81. + self.tab_height + 25. * i as f32,
                     (self.column_width - 8.).max(1.),
                     25.,
                 );
@@ -333,6 +640,135 @@ impl Layout {
         self.sort = sort;
         self
     }
+    /// Apply only contiguous observed model sections. Called after tabs and
+    /// columns have established the final viewport geometry.
+    pub fn with_groups(mut self,group:GroupKey,sections:Vec<GroupSection>)->Self {
+        self.group=group;
+        if group==GroupKey::None || sections.is_empty() {return self;}
+        let mut expected=0usize;
+        for section in &sections {
+            if section.start!=expected || section.end<=section.start || section.end>self.total {
+                return self;
+            }
+            expected=section.end;
+        }
+        if expected!=self.total{return self;}
+        let horizontal=self.style==ViewStyle::Gallery;
+        let mut position=if horizontal{self.rail+self.left}else{self.body_y};
+        let header_h=if self.style==ViewStyle::Grid{26.}else{24.};
+        let group_gap=if horizontal{12.}else if self.style==ViewStyle::Grid{10.}else{5.};
+        for section in sections {
+            let count=section.end-section.start;
+            let items=position+if horizontal{0.}else{header_h};
+            let extent=if horizontal {
+                (count as f32*(self.cell_w+self.col_gap)-self.col_gap).max(110.)
+            } else {
+                count.div_ceil(self.columns) as f32*(self.row_h+self.gap)-self.gap
+            };
+            let content_end=items+extent;
+            let boundary=content_end+group_gap;
+            self.groups.push(PositionedGroup{start:section.start,end:section.end,label:section.label,
+                header:position,items,content_end,boundary});
+            position=boundary;
+        }
+        let end=self.groups.last().expect("validated nonempty sections").content_end;
+        self.max_scroll=if horizontal {
+            (end+self.left-self.gallery_right()).max(0.)
+        }else{
+            (end+if self.style==ViewStyle::Grid{16.}else{11.}-self.body_end).max(0.)
+        };
+        self.scroll=if self.requested_scroll.is_finite(){self.requested_scroll.clamp(0.,self.max_scroll)}else{0.};
+        self
+    }
+
+    fn group_of(&self,i:usize)->Option<(usize,&PositionedGroup)> {
+        let at=self.groups.partition_point(|g|g.end<=i);
+        let g=self.groups.get(at)?;
+        (i>=g.start&&i<g.end).then_some((at,g))
+    }
+
+    fn group_band(&self)->f32 {
+        if self.style==ViewStyle::Gallery&&!self.groups.is_empty(){
+            20_f32.min((self.body_y-self.content_top()).max(0.))
+        }else{0.}
+    }
+
+    fn group_header(&self,g:&PositionedGroup)->Box2 {
+        if self.style==ViewStyle::Gallery{
+            Box2::at(g.header-self.scroll,self.body_y-self.group_band(),g.content_end-g.header,self.group_band())
+        }else{
+            Box2::at(self.rail+self.left,g.header-self.scroll,
+                if self.style==ViewStyle::Grid{(self.w as f32-self.rail-2.*self.left).max(1.)}else{self.cell_w},
+                g.items-g.header)
+        }
+    }
+
+    fn grouped_hit(&self,point:(f64,f64))->Option<Hit>{
+        let horizontal=self.style==ViewStyle::Gallery;
+        let axis=(if horizontal{point.0 as f32}else{point.1 as f32})+self.scroll;
+        let group=self.groups.get(self.groups.partition_point(|g|g.boundary<=axis))?;
+        if axis<group.items||axis>=group.content_end{return None;}
+        let index=if horizontal{
+            group.start+((axis-group.items)/(self.cell_w+self.col_gap)).floor() as usize
+        }else{
+            let col=((point.0 as f32-self.rail-self.left)/(self.cell_w+self.col_gap)).floor();
+            if col<0.||col>=self.columns as f32{return None;}
+            let row=((axis-group.items)/(self.row_h+self.gap)).floor() as usize;
+            group.start+row*self.columns+col as usize
+        };
+        if index>=group.end{return None;}
+        let r=self.entry(index);
+        (r.contains(point)&&(!horizontal||(r.x>=self.rail&&r.x+r.w<=self.gallery_right())))
+            .then_some(Hit::Entry(index))
+    }
+
+    /// The next real visual row; the partial last row of a group cannot
+    /// wrap into another group's header or skip one of its first items.
+    pub fn vertical_neighbor(&self,i:usize,down:bool)->usize{
+        if self.total==0{return 0;}
+        let i=i.min(self.total-1);
+        let Some((at,g))=self.group_of(i)else{
+            return if down{i.saturating_add(self.columns).min(self.total-1)}else{i.saturating_sub(self.columns)};
+        };
+        let rel=i-g.start;
+        let row=rel/self.columns;
+        let col=rel%self.columns;
+        let rows=(g.end-g.start).div_ceil(self.columns);
+        if down {
+            if row+1<rows{return (g.start+(row+1)*self.columns+col).min(g.end-1);}
+            if let Some(next)=self.groups.get(at+1){return (next.start+col).min(next.end-1);}
+            self.total-1
+        }else{
+            if row>0{return g.start+(row-1)*self.columns+col;}
+            if at>0 {
+                let previous=&self.groups[at-1];
+                let last=(previous.end-previous.start-1)/self.columns;
+                return (previous.start+last*self.columns+col).min(previous.end-1);
+            }
+            0
+        }
+    }
+
+    /// Binary slices of the actual item geometry. No scan of offscreen
+    /// groups/entries, and vertical overscan includes pixels under glass.
+    fn grouped_entries_in_view(&self)->std::ops::Range<usize>{
+        let horizontal=self.style==ViewStyle::Gallery;
+        let lower=if horizontal{self.rail}else{0.};
+        let upper=if horizontal{self.gallery_right()}else{self.body_end};
+        let search=|trailing:bool,edge:f32|{
+            let (mut lo,mut hi)=(0,self.total);
+            while lo<hi {
+                let i=lo+(hi-lo)/2;
+                let r=self.entry(i);
+                let position=if horizontal{r.x+if trailing{r.w}else{0.}}
+                    else{r.y+if trailing{r.h}else{0.}};
+                if if trailing {position<=edge}else{position<edge} {lo=i+1;}else{hi=i;}
+            }
+            lo
+        };
+        search(true,lower)..search(false,upper)
+    }
+
     pub fn with_preview_position(mut self, position: Option<(usize, usize)>) -> Self {
         self.preview_position = position;
         self
@@ -348,10 +784,10 @@ impl Layout {
         self
     }
     fn headers(&self) -> Vec<(SortKey, &'static str, Box2)> {
-        if self.style != ViewStyle::List || self.body_end <= HEADER_HEIGHT {
+        if self.style != ViewStyle::List || self.body_end <= self.content_top() {
             return Vec::new();
         }
-        let rect = Box2::at(self.rail + self.left, HEADER_HEIGHT, self.cell_w, 28.);
+        let rect = Box2::at(self.rail + self.left, self.content_top(), self.cell_w, 28.);
         let columns = list_columns(self, rect);
         let keys = [
             (SortKey::Name, "Имя"),
@@ -389,8 +825,8 @@ impl Layout {
         if self.style == ViewStyle::Gallery {
             let dx = if r.x < self.rail + self.left {
                 r.x - self.rail - self.left
-            } else if r.x + r.w > self.w as f32 - self.left {
-                r.x + r.w - self.w as f32 + self.left
+            } else if r.x + r.w > self.gallery_right() - self.left {
+                r.x + r.w - self.gallery_right() + self.left
             } else {
                 0.
             };
@@ -440,11 +876,11 @@ impl Layout {
     }
     fn body_visible_top(&self) -> f32 {
         if matches!(self.style, ViewStyle::List | ViewStyle::Column) {
-            81.
+            81. + self.tab_height
         } else if self.style == ViewStyle::Gallery {
             self.body_y
         } else {
-            HEADER_HEIGHT
+            self.content_top()
         }
     }
     fn grid_icon_box(&self, i: usize) -> Box2 {
@@ -477,7 +913,7 @@ impl Layout {
                 return Some(Box2::at(r.x, r.y, r.w.clamp(1., 256.), r.h.clamp(1., 256.)));
             }
             let r = self.entry(i);
-            if r.x + r.w <= self.rail || r.x >= self.w as f32 || r.x < self.rail {
+            if r.x + r.w <= self.rail || r.x + r.w > self.gallery_right() || r.x < self.rail {
                 return None;
             }
             return Some(Box2::at(r.x + 14., r.y + 4., r.w - 28., 45.));
@@ -498,6 +934,16 @@ impl Layout {
         Some(b)
     }
     fn entry(&self, i: usize) -> Box2 {
+        if let Some((_,g))=self.group_of(i) {
+            let rel=i-g.start;
+            if self.style==ViewStyle::Gallery {
+                return Box2::at(g.items+rel as f32*(self.cell_w+self.col_gap)-self.scroll,
+                    self.body_y,self.cell_w,self.row_h);
+            }
+            return Box2::at(self.rail+self.left+(rel%self.columns) as f32*(self.cell_w+self.col_gap),
+                g.items+(rel/self.columns) as f32*(self.row_h+self.gap)-self.scroll,
+                self.cell_w,self.row_h);
+        }
         if self.style == ViewStyle::Gallery {
             return Box2::at(
                 self.rail + self.left + i as f32 * (self.cell_w + self.col_gap) - self.scroll,
@@ -513,11 +959,13 @@ impl Layout {
             self.row_h,
         )
     }
-    fn side(&self, i: usize) -> Box2 {
-        if SIDES[i] == Sidebar::Trash {
-            // The reference puts Trash in Locations, beneath Favorites.
-            let top = 254_f32.min((self.h as f32 - 33.).max(185.));
-            Box2::at(9., top, (self.rail - 18.).clamp(1., 131.), 26.)
+    fn side(&self,i:usize)->Box2{
+        let mut r=self.side_base(i);r.y-=self.sidebar_scroll;r
+    }
+    fn side_base(&self, i: usize) -> Box2 {
+        if SIDES[i] == Sidebar::Locations || SIDES[i] == Sidebar::Trash {
+            let top=self.locations_top()+if self.storage_enabled&&SIDES[i]==Sidebar::Trash{25.}else{0.};
+            Box2::at(9.,top,(self.rail-18.).clamp(1.,131.),26.)
         } else {
             Box2::at(8., 67. + 25. * i as f32, (self.rail - 16.).max(1.), 24.)
         }
@@ -545,7 +993,7 @@ impl Layout {
                 let Some(index) = SIDES.iter().position(|s| *s == side) else {
                     return;
                 };
-                self.side(index)
+                let Some(r)=self.sidebar_clip(self.side(index))else{return;};r
             }
             _ => return,
         };
@@ -621,37 +1069,56 @@ impl Layout {
         );
     }
 
+    fn has_direct_modes(&self) -> bool { self.w as f32 - self.rail >= 500. }
+    fn toolbar_action_factor(&self) -> f32 {
+        if self.w < 708 {0.}
+        else if self.w >= 890 {1.}
+        else {1.-self.search_motion}
+    }
+    fn direct_toolbar_actions(&self) -> bool {
+        // Overflow becomes available before a shrinking direct target is
+        // too small to use; rendering and hit testing use its actual pose.
+        self.toolbar_action_factor() >= 0.65
+    }
     // Stable, generous input extents; toolbar paint derives its visual subrects from these.
     fn controls(&self) -> [(Hit, Box2); 7] {
         let w = self.w as f32;
         let pane = w - self.rail;
-        let nav = if pane < 280. { 22. } else { 30. };
-        let mode = if pane < 280. { 22. } else { 36. };
-        let action = if self.w > 700 { 36.5 } else { 0. };
-        let search = if pane < 230. {
-            24.
-        } else if self.w < 708 {
-            (pane * 0.32).clamp(66., 179.)
+        let nav = if pane < 280. { 22. } else if self.w >= 708 { 35. } else { 30. };
+        let mode = if self.w >= 890 { 38. } else if self.w >= 708 { 35. } else if pane < 320. { 22. } else { 28. };
+        // More remains operable in narrow windows; Preview is available
+        // from that menu / via Space when the dedicated button cannot fit.
+        let more = if self.w > 700 { 36.5 } else { 28. };
+        let preview = if self.w > 700 { 36.5 } else if pane >= 395. { 28. } else { 0. };
+        let search = if self.w >= 708 {
+            // Golden Gate uses a compact magnifier when idle; the actual
+            // search field expands only when invoked, including Ctrl+F.
+            let expanded = (pane * 0.28).clamp(150., 240.);
+            35. + (expanded - 35.) * self.search_motion
+        } else if pane < 320. {
+            29.
         } else {
-            (179. + (w - 708.) * 125. / 182.).clamp(179., 304.)
+            (pane * 0.26).clamp(56., 162.)
         };
         let end = w - 14.;
-        let actions = end - search - 8. - 2. * action;
-        let modes = actions
-            - (if self.w >= 900 { 4. } else { 2. }) * mode
-            - if action > 0. { 8. } else { 0. };
+        let action_factor = self.toolbar_action_factor();
+        let tag = 35. * action_factor;
+        let sort = 54. * action_factor;
+        let actions = end - search - 8. - preview - tag - more;
+        let modes = actions - sort
+            - (if self.has_direct_modes() { 4. } else { 2. }) * mode - 8.;
         [
-            (Hit::Back, Box2::at(self.rail + 12., 11., nav, 33.)),
-            (Hit::Forward, Box2::at(self.rail + 12. + nav, 11., nav, 33.)),
-            (Hit::List, Box2::at(modes, 11., mode, 33.)),
-            (Hit::Grid, Box2::at(modes + mode, 11., mode, 33.)),
-            (Hit::Preview, Box2::at(actions, 11., action, 33.)),
-            (Hit::More, Box2::at(actions + action, 11., action, 33.)),
-            (Hit::Search, Box2::at(end - search, 11., search, 33.)),
+            (Hit::Back, Box2::at(self.rail + 12., 10., nav, 35.)),
+            (Hit::Forward, Box2::at(self.rail + 12. + nav, 10., nav, 35.)),
+            (Hit::Grid, Box2::at(modes, 10., mode, 35.)),
+            (Hit::List, Box2::at(modes + mode, 10., mode, 35.)),
+            (Hit::Preview, Box2::at(actions, 10., preview, 35.)),
+            (Hit::More, Box2::at(actions + preview + tag, 10., more, 35.)),
+            (Hit::Search, Box2::at(end - search, 10., search, 35.)),
         ]
     }
     fn extra_mode_controls(&self) -> Vec<(Hit, Box2)> {
-        if self.w < 900 {
+        if !self.has_direct_modes() {
             return Vec::new();
         }
         let grid = self.controls()[3].1;
@@ -666,6 +1133,34 @@ impl Layout {
             ),
         ]
     }
+    fn extra_action_controls(&self) -> Vec<(Hit, Box2)> {
+        let factor=self.toolbar_action_factor();
+        if factor==0. { return Vec::new(); }
+        let controls = self.controls();
+        let r = controls[4].1;
+        vec![
+            (Hit::ToolbarSort, Box2::at(r.x - 54.*factor, r.y, 46.*factor, r.h)),
+            (Hit::ToolbarTags, Box2::at(r.x + r.w, r.y, 35.*factor, r.h)),
+        ].into_iter().filter(|(_,r)|r.w>2.).collect()
+    }
+    fn sort_menu_bounds(&self) -> Box2 {
+        let anchor = self.extra_action_controls().into_iter()
+            .find(|(hit,_)| *hit == Hit::ToolbarSort)
+            .map(|(_,r)| r).unwrap_or(self.controls()[5].1);
+        let w = (self.w as f32 - 16.).min(202.);
+        Box2::at((anchor.x + anchor.w - w).clamp(8., self.w as f32 - w - 8.), 47., w,
+            274_f32.min((self.h as f32-55.).max(1.)))
+    }
+    fn sort_menu_rows(&self) -> Vec<(Hit, Box2)> {
+        let r = self.sort_menu_bounds();
+        let k=r.h/274.;
+        let mut rows:Vec<_>=[SortKey::Name, SortKey::Modified, SortKey::Kind, SortKey::Size]
+            .into_iter().enumerate().map(|(i,key)| (Hit::Sort(key),
+                Box2::at(r.x+4.,r.y+(26.+25.*i as f32)*k,r.w-8.,24.*k))).collect();
+        rows.extend(GroupKey::ALL.into_iter().enumerate().map(|(i,key)|(Hit::Group(key),
+            Box2::at(r.x+4.,r.y+(155.+23.*i as f32)*k,r.w-8.,22.*k))));
+        rows
+    }
     fn panel_bounds(&self, preview: bool) -> Box2 {
         if preview {
             let w = (self.w as f32 - 24.).min(380.);
@@ -679,19 +1174,24 @@ impl Layout {
                 (r.x + r.w - w).clamp(8., self.w as f32 - w - 8.),
                 47.,
                 w,
-                141.,
+                (if self.direct_toolbar_actions() { 141_f32 } else { 193_f32 }).min((self.h as f32 - 55.).max(1.)),
             )
         }
     }
-    fn menu_rows(&self) -> [(Hit, Box2); 5] {
+    fn menu_rows(&self) -> Vec<(Hit, Box2)> {
         let r = self.panel_bounds(false);
-        [
-            (Hit::Preview, Box2::at(r.x + 4., r.y + 4., r.w - 8., 23.)),
-            (Hit::Details, Box2::at(r.x + 4., r.y + 30., r.w - 8., 23.)),
-            (Hit::Search, Box2::at(r.x + 4., r.y + 60., r.w - 8., 23.)),
-            (Hit::Column, Box2::at(r.x + 4., r.y + 86., r.w - 8., 23.)),
-            (Hit::Gallery, Box2::at(r.x + 4., r.y + 112., r.w - 8., 23.)),
-        ]
+        let nominal = if self.direct_toolbar_actions() {141.} else {193.};
+        let k=(r.h/nominal).min(1.);
+        let row=|hit,offset| (hit,Box2::at(r.x+4.,r.y+offset*k,r.w-8.,23.*k));
+        let mut rows = vec![
+            row(Hit::Preview,4.), row(Hit::Details,30.), row(Hit::Search,60.),
+            row(Hit::Column,86.), row(Hit::Gallery,112.),
+        ];
+        if !self.direct_toolbar_actions() {
+            rows.push(row(Hit::ToolbarSort,138.));
+            rows.push(row(Hit::ToolbarTags,164.));
+        }
+        rows
     }
     fn panel_close(&self) -> Box2 {
         let r = self.panel_bounds(true);
@@ -852,6 +1352,10 @@ impl Layout {
             };
         }
         if more_open {
+            if self.toolbar_sort_open {
+                return self.sort_menu_rows().into_iter().find_map(|(hit,r)| r.contains(point).then_some(hit))
+                    .or_else(|| (!self.sort_menu_bounds().contains(point)).then_some(Hit::ClosePanel));
+            }
             return self
                 .menu_rows()
                 .into_iter()
@@ -872,8 +1376,15 @@ impl Layout {
                 self.rail + self.left + self.cell_w + 4.,
             )
         } else {
-            (self.rail, self.w as f32)
+            (self.rail, if self.style == ViewStyle::Gallery { self.gallery_right() } else { self.w as f32 })
         };
+        if !self.groups.is_empty(){
+            let horizontal=self.style==ViewStyle::Gallery;
+            let axis=(if horizontal{x as f32}else{y as f32})+self.scroll;
+            if let Some(g)=self.groups.get(self.groups.partition_point(|g|g.boundary<=axis)){
+                if self.group_header(g).contains((x,y)){return false;}
+            }
+        }
         (f64::from(left)..f64::from(right)).contains(&x)
             && (f64::from(self.body_visible_top())..f64::from(self.body_end)).contains(&y)
     }
@@ -887,19 +1398,45 @@ impl Layout {
             .controls()
             .into_iter()
             .chain(self.extra_mode_controls())
+            .chain(self.extra_action_controls())
         {
-            if rect.contains(point) {
+            if rect.w > 0. && rect.contains(point) {
                 return Some(hit);
+            }
+        }
+        if let Some(button) = self.new_tab_button() {
+            if button.contains(point) { return Some(Hit::NewTab); }
+            for (idx, rect, close) in self.tab_slots() {
+                if close.contains(point) { return Some(Hit::CloseTab(self.tabs[idx].0)); }
+                if rect.contains(point) { return Some(Hit::Tab(self.tabs[idx].0)); }
+            }
+            if x >= self.rail as f64 && y >= HEADER_HEIGHT as f64 && y < self.content_top() as f64 {
+                return None;
             }
         }
         if y < HEADER_HEIGHT as f64 {
             return chrome_hit(point).map(Hit::Chrome);
         }
+        if !self.storage_busy {
+            if let Some((hit, _)) = self.storage_buttons().into_iter().find(|(_, rect)| rect.contains(point)) {
+                return Some(hit);
+            }
+        }
         if x < (self.rail as f64) {
-            return SIDES
-                .into_iter()
-                .enumerate()
-                .find_map(|(i, side)| self.side(i).contains(point).then_some(Hit::Sidebar(side)));
+            if self.extended_sidebar()&&!self.sidebar_contains(point){return None;}
+            if self.sidebar_interactive{
+                if let Some((section,_,_))=self.section_headers().into_iter().find(|(_,_,r)|r.contains(point)){
+                    return Some(Hit::SidebarSection(section));
+                }
+            }
+            if let Some((hit,_))=self.favorite_slots().into_iter().chain(self.section_slots()).find(|(_,rect)|rect.contains(point)){return Some(hit);}
+            return SIDES.into_iter().enumerate()
+                .filter(|(_,side)| match side{
+                    Sidebar::Locations=>self.storage_enabled&&!self.collapsed(SidebarSection::Locations),
+                    Sidebar::Trash=>!self.collapsed(SidebarSection::Locations),
+                    _=>!self.collapsed(SidebarSection::Favorites),
+                })
+                .find_map(|(i,side)|self.sidebar_clip(self.side(i)).filter(|r|r.contains(point)).map(|_|Hit::Sidebar(side)));
         }
         if let Some((key, _, _)) = self
             .headers()
@@ -918,6 +1455,7 @@ impl Layout {
         if y < self.body_visible_top() as f64 || y >= self.body_end as f64 {
             return None;
         }
+        if !self.groups.is_empty(){return self.grouped_hit(point);}
         if self.style == ViewStyle::Gallery {
             let i = ((x as f32 + self.scroll - self.rail - self.left)
                 / (self.cell_w + self.col_gap))
@@ -927,7 +1465,7 @@ impl Layout {
             }
             let tile = self.entry(i as usize);
             return (tile.x >= self.rail
-                && tile.x + tile.w <= self.w as f32
+                && tile.x + tile.w <= self.gallery_right()
                 && tile.contains(point))
             .then_some(Hit::Entry(i as usize));
         }
@@ -946,6 +1484,7 @@ impl Layout {
 #[derive(Default)]
 pub struct GlassCache {
     quick_look: QuickLookBackdrop,
+    toolbar_menu: crate::context_menu::ContextBackdrop,
     key: Option<u64>,
     rgb: Vec<u8>,
     strips: [Vec<u8>; 2],
@@ -980,6 +1519,7 @@ fn sidebar_label(side: Sidebar) -> &'static str {
         Sidebar::Desktop => "Рабочий стол",
         Sidebar::Documents => "Документы",
         Sidebar::Downloads => "Загрузки",
+        Sidebar::Locations => "Компьютер",
         Sidebar::Trash => "Корзина",
     }
 }
@@ -1029,6 +1569,13 @@ fn chrome_icon(p: &mut Painter<'_>, side: Sidebar, x: f32, y: f32, scale: u32, i
             b.line_to(-4.5, 4.2);
             b.line_to(4.5, 4.2);
             b.line_to(4.5, 2.);
+        }
+        Sidebar::Locations => {
+            // Drive silhouette with a small activity light.
+            b.move_to(-4.8, 0.); b.line_to(-3.4, -4.); b.line_to(3.4, -4.);
+            b.line_to(4.8, 0.); b.line_to(4.8, 3.3); b.line_to(-4.8, 3.3); b.close();
+            b.move_to(-4.8, 0.); b.line_to(4.8, 0.);
+            b.move_to(2.4, 1.8); b.line_to(3.2, 1.8);
         }
         Sidebar::Trash => {
             // Native vector of the V41 trash outline, normalized to sidebar size.
@@ -1102,8 +1649,10 @@ fn grid_icon_size(l: &Layout) -> (f32, f32) {
         (48., 42.)
     } else if l.w <= 700 {
         (53., 44.)
+    } else if l.w >= 900 {
+        (90., 77.)
     } else {
-        (70., 60.)
+        (82., 70.)
     }
 }
 fn inline_slot(l: &Layout, r: Box2, text: &str, p: &Painter<'_>) -> InlineSlot {
@@ -1305,6 +1854,33 @@ fn draw_preview_art(
     }
 }
 
+fn paint_group_headers(p:&mut Painter<'_>,l:&Layout,pal:ChromePalette) {
+    if l.groups.is_empty(){return;}
+    let horizontal=l.style==ViewStyle::Gallery;
+    let lower=if horizontal{l.rail}else{0.};
+    let upper=if horizontal{l.gallery_right()}else{l.body_end};
+    let start=l.groups.partition_point(|g|g.boundary<=lower+l.scroll);
+    for g in l.groups.iter().skip(start).take_while(|g|g.header-l.scroll<upper) {
+        let mut r=l.group_header(g);
+        if horizontal{
+            let end=(r.x+r.w).min(l.gallery_right());
+            r.x=r.x.max(l.rail+3.);
+            r.w=end-r.x;
+        }
+        if r.w<=12.||r.h<12.||r.y+r.h<=0.||r.y>=l.body_end{continue;}
+        if l.style==ViewStyle::Column && r.y<l.body_visible_top(){continue;}
+        let fs=if horizontal||l.style==ViewStyle::Column{11.}else{12.};
+        let label=clip_text(p,&g.label,fs,(r.w-15.).max(1.),true);
+        p.text(&label,r.x+6.,r.y+r.h*0.5+fs*0.35,fs,true,pal.ink);
+        if !horizontal {
+            let x=r.x+5.;
+            p.fill(Box2::at(x,r.y+r.h-2.,(r.w-10.).max(0.),1.),0.,pal.rail_edge);
+        } else {
+            p.fill(Box2::at(r.x,r.y+3.,1.,(r.h-6.).max(1.)),0.,pal.rail_edge);
+        }
+    }
+}
+
 fn paint_gallery(
     p: &mut Painter<'_>,
     l: &Layout,
@@ -1316,29 +1892,21 @@ fn paint_gallery(
     let active = l.current.and_then(|i| s.entries.get(i));
     if let Some(e) = active {
         draw_preview_art(p, e, stage, scale, s.dark);
-        let name = clip_text(p, e.name, 13., stage.w - 8., true);
-        p.center(
-            &name,
-            stage.x + stage.w / 2.,
-            l.body_y - 17.,
-            13.,
-            true,
-            pal.ink,
-        );
-        let info = format!("{} · {}", e.artwork.label(), e.size);
-        let info = clip_text(p, &info, 10.5, stage.w - 8., false);
-        p.center(
-            &info,
-            stage.x + stage.w / 2.,
-            l.body_y - 4.,
-            10.5,
-            false,
-            pal.muted,
-        );
+        if l.gallery_info().is_none() {
+            let name = clip_text(p, e.name, 13., stage.w - 8., true);
+            p.center(
+                &name, stage.x + stage.w / 2., l.body_y - l.group_band() - 17., 13., true, pal.ink,
+            );
+            let info = format!("{} · {}", e.artwork.label(), e.size);
+            let info = clip_text(p, &info, 10.5, stage.w - 8., false);
+            p.center(
+                &info, stage.x + stage.w / 2., l.body_y - l.group_band() - 4., 10.5, false, pal.muted,
+            );
+        }
     } else {
         p.center(
             if s.entries.is_empty() {
-                "Папка пуста"
+                l.collection_status.as_deref().unwrap_or("Папка пуста")
             } else {
                 "Выберите объект"
             },
@@ -1350,16 +1918,19 @@ fn paint_gallery(
         );
     }
     p.fill(
-        Box2::at(l.rail, l.body_y - 1., l.w as f32 - l.rail, 1.),
+        Box2::at(l.rail, l.body_y - l.group_band() - 1., l.gallery_right() - l.rail, 1.),
         0.,
         pal.rail_edge,
     );
     let first = (l.scroll / (l.cell_w + l.col_gap)).floor().max(0.) as usize;
-    let count = ((l.w as f32 - l.rail) / (l.cell_w + l.col_gap)).ceil() as usize + 2;
-    for i in first..(first + count).min(s.entries.len()) {
+    let count = ((l.gallery_right() - l.rail) / (l.cell_w + l.col_gap)).ceil() as usize + 2;
+    let visible=if l.groups.is_empty(){first..(first+count).min(s.entries.len())}
+        else{l.grouped_entries_in_view()};
+    paint_group_headers(p,l,pal);
+    for i in visible {
         let r = l.entry(i);
         // Don't paint across the sidebar or outside the window.
-        if r.x < l.rail || r.x + r.w > l.w as f32 {
+        if r.x < l.rail || r.x + r.w > l.gallery_right() {
             continue;
         }
         let e = &s.entries[i];
@@ -1382,10 +1953,56 @@ fn paint_gallery(
     }
     if let Some(edit) = s.inline_edit {
         let r = l.entry(edit.visible_index);
-        if r.x >= l.rail && r.x + r.w <= l.w as f32 {
+        if r.x >= l.rail && r.x + r.w <= l.gallery_right() {
             let slot = inline_slot(l, r, edit.text, p);
             paint_inline_editor(p, edit, slot, s.dark);
         }
+    }
+    if let Some(info) = l.gallery_info() {
+        paint_gallery_info(p, info, active, pal, scale, s.dark);
+    }
+}
+
+/// The side pane only uses metadata already furnished by the Files model.
+/// In particular we never report a thumbnail's scaled dimensions as an
+/// original file's dimensions, or fabricate creation dates/tags.
+fn paint_gallery_info(
+    p: &mut Painter<'_>,
+    area: Box2,
+    active: Option<&EntryView<'_>>,
+    pal: ChromePalette,
+    scale: u32,
+    dark: bool,
+) {
+    p.fill(area, 0., color(dark, 0xf0f0f1, 0x292b30));
+    p.fill(Box2::at(area.x, area.y, 1., area.h), 0., pal.rail_edge);
+    let x = area.x + 10.;
+    let width = (area.w - 20.).max(1.);
+    if let Some(entry) = active {
+        let icon = Box2::at(x, area.y + 11., 34., 34.);
+        draw_preview_art(p, entry, icon, scale, dark);
+        let label = clip_text(p, entry.name, 12., width - 42., true);
+        p.text(&label, x + 42., area.y + 22., 12., true, pal.ink);
+        let subtitle = clip_text(p, entry.artwork.label(), 10.5, width - 42., false);
+        p.text(&subtitle, x + 42., area.y + 38., 10.5, false, pal.muted);
+        p.fill(Box2::at(x, area.y + 52., width, 1.), 0., pal.rail_edge);
+        p.text("Сведения", x, area.y + 68., 11.5, true, pal.ink);
+        let fields = [
+            ("Имя", entry.name),
+            ("Размер", entry.size),
+            ("Дата изменения", entry.modified),
+        ];
+        for (i, (label, value)) in fields.into_iter().enumerate() {
+            let y = area.y + 88. + i as f32 * 38.;
+            if y + 16. > area.y + area.h - 6. { break; }
+            p.text(label, x, y, 10.5, false, pal.muted);
+            let value = clip_text(p, if value.is_empty() { "—" } else { value }, 11., width, false);
+            p.text(&value, x, y + 16., 11., false, pal.ink);
+        }
+    } else {
+        p.text("Сведения", x, area.y + 21., 11.5, true, pal.ink);
+        let label = clip_text(p, "Нет выбранного объекта", 11., width, false);
+        p.text(&label, x, area.y + 42., 11., false, pal.muted);
     }
 }
 
@@ -1399,13 +2016,13 @@ fn paint_columns(
     for (col, a) in l.ancestors.iter().enumerate() {
         let x = l.rail + col as f32 * l.column_width;
         let title = clip_text(p, &a.title, 11., l.column_width - 16., true);
-        p.text(&title, x + 8., 73., 11., true, pal.muted);
+        p.text(&title, x + 8., 73. + l.tab_height, 11., true, pal.muted);
         p.fill(
             Box2::at(
                 x + l.column_width - 1.,
-                HEADER_HEIGHT,
+                l.content_top(),
                 1.,
-                l.body_end - HEADER_HEIGHT,
+                (l.body_end - l.content_top()).max(0.),
             ),
             0.,
             pal.rail_edge,
@@ -1435,7 +2052,7 @@ fn paint_columns(
     }
     let x = l.rail + l.left;
     let title = clip_text(p, s.title, 11., l.cell_w - 12., true);
-    p.text(&title, x + 4., 73., 11., true, pal.muted);
+    p.text(&title, x + 4., 73. + l.tab_height, 11., true, pal.muted);
     if let Some(r) = l.preview_box {
         p.fill(Box2::at(r.x - 1., r.y, 1., r.h), 0., pal.rail_edge);
         if let Some(e) = l.current.and_then(|i| s.entries.get(i)) {
@@ -1482,6 +2099,15 @@ fn paint_content(
     pal: ChromePalette,
     scale: u32,
 ) {
+    if l.storage_unavailable {
+        let center = l.rail + (l.w as f32 - l.rail) * 0.5;
+        let y = l.body_visible_top() + 40.;
+        p.center("Том или папка недоступны", center, y, 13., true, pal.ink);
+        let hint = clip_text(p, "Вернитесь к компьютеру или нажмите F5",
+            11., l.w as f32 - l.rail - 16., false);
+        p.center(&hint, center, y + 22., 11., false, pal.muted);
+        return;
+    }
     if l.style == ViewStyle::Gallery {
         paint_gallery(p, l, s, pal, scale);
         return;
@@ -1499,14 +2125,14 @@ fn paint_content(
             p.text(
                 text,
                 l.rail + 17.,
-                115.,
+                115. + l.tab_height,
                 14.,
                 false,
                 color(s.dark, 0x666970, 0xb1b1ba),
             );
         } else {
             p.center(
-                "Папка пуста",
+                l.collection_status.as_deref().unwrap_or("Папка пуста"),
                 if l.style == ViewStyle::Column {
                     l.rail + l.left + l.cell_w / 2.
                 } else {
@@ -1526,12 +2152,19 @@ fn paint_content(
         .ceil()
         .max(0.) as usize
         + 1;
-    let from = first.saturating_mul(l.columns).min(s.entries.len());
-    let until = last.saturating_mul(l.columns).min(s.entries.len());
+    let range=if l.groups.is_empty(){
+        first.saturating_mul(l.columns).min(s.entries.len())..last.saturating_mul(l.columns).min(s.entries.len())
+    }else{l.grouped_entries_in_view()};
+    let from=range.start;
+    let until=range.end.min(s.entries.len());
+    paint_group_headers(p,l,pal);
     for i in from..until {
         let e = &s.entries[i];
         let r = l.entry(i);
         let edit = s.inline_edit.filter(|edit| edit.visible_index == i);
+        let tag_count=l.tags.binary_search_by_key(&i,|(index,_)|*index).ok()
+            .map_or(0,|at|l.tags[at].1.len().min(7));
+        let tag_space=if tag_count>0 {tag_count as f32*7.+4.}else{0.};
         let selected =
             s.selected == Some(i) || s.multi_selection.binary_search(&i).is_ok() || edit.is_some();
         let hovered = s.hover == Some(Hit::Entry(i));
@@ -1601,7 +2234,7 @@ fn paint_content(
             );
             if l.style == ViewStyle::Column {
                 if edit.is_none() {
-                    let name = clip_text(p, e.name, 12., (r.w - 46.).max(1.), false);
+                    let name = clip_text(p, e.name, 12., (r.w - 46. - tag_space).max(1.), false);
                     p.text(&name, r.x + 33., r.y + 16.5, 12., false, ink);
                 }
                 if e.artwork.label() == "Папка" {
@@ -1611,7 +2244,7 @@ fn paint_content(
             }
             let columns = list_columns(l, r);
             if edit.is_none() {
-                let name = clip_text(p, e.name, 12., (columns[1] - r.x - 36.).max(14.), false);
+                let name = clip_text(p, e.name, 12., (columns[1] - r.x - 36. - tag_space).max(14.), false);
                 p.text(&name, r.x + 33., r.y + 16.5, 12., false, ink);
             }
             let second = if selected && s.focused {
@@ -1657,6 +2290,14 @@ fn paint_content(
     {
         let slot = inline_slot(l, l.entry(edit.visible_index), edit.text, p);
         paint_inline_editor(p, edit, slot, s.dark);
+    }
+    if l.style==ViewStyle::Column&&!l.groups.is_empty(){
+        let x=l.rail+l.left-4.;
+        let h=(l.body_visible_top()-l.content_top()).max(0.);
+        p.fill(Box2::at(x,l.content_top(),l.cell_w+8.,h),0.,pal.surface);
+        let title=clip_text(p,s.title,11.,l.cell_w-12.,true);
+        p.text(&title,x+8.,73.+l.tab_height,11.,true,pal.muted);
+        p.fill(Box2::at(x,l.body_visible_top()-1.,l.cell_w+8.,1.),0.,pal.rail_edge);
     }
 }
 fn list_columns(l: &Layout, r: Box2) -> [f32; 4] {
@@ -1817,6 +2458,11 @@ impl ToolbarOpticalRow {
     }
 }
 
+fn toolbar_scroll_mix(scroll: f32) -> f32 {
+    let t = (scroll / 28.).clamp(0., 1.);
+    t * t * (3. - 2. * t)
+}
+
 fn paint_glass(
     p: &mut Painter<'_>,
     l: &Layout,
@@ -1835,7 +2481,8 @@ fn paint_glass(
     }
     let radii = [12 * k, 12 * k, 13 * k];
     let h = (top + radii.iter().sum::<usize>()).min((l.body_end * scale as f32) as usize);
-    let real_blur = l.scroll > 0. && h >= top && w.saturating_mul(h) <= 2_000_000;
+    let strength = toolbar_scroll_mix(l.scroll);
+    let real_blur = strength > 0. && h >= top && w.saturating_mul(h) <= 2_000_000;
     if !real_blur {
         // At rest, a separable 1D profile suffices, on the same CSS-like
         // gradient seed used by dynamic scroll glass.
@@ -1895,13 +2542,26 @@ fn paint_glass(
         }
         cache.key = Some(key);
     }
+    // No discontinuity when crossing zero scroll. The underlying content
+    // determines optical strength with a reversible smoothstep shoulder,
+    // and the settled blur remains cached independently of this blend.
+    let quiet = (strength < 1.).then(|| toolbar_seed_profile(h, scale, l.style, s.dark));
     for py in 0..top {
         let start = (py * stride + x) * 4;
+        let stationary = quiet.as_ref().map(|seed| {
+            let base = [seed[3 * py], seed[3 * py + 1], seed[3 * py + 2]];
+            ToolbarOpticalRow::new((py as f32 + 0.5) / scale as f32, s.dark, l.style)
+                .coat(toolbar_saturation(base))
+        });
         for (src, dst) in cache.rgb[py * w * 3..(py + 1) * w * 3]
             .chunks_exact(3)
             .zip(pix.data_mut()[start..start + w * 4].chunks_exact_mut(4))
         {
-            dst[..3].copy_from_slice(src);
+            if let Some(base) = stationary {
+                dst[..3].copy_from_slice(&mix(base, [src[0], src[1], src[2]], strength));
+            } else {
+                dst[..3].copy_from_slice(src);
+            }
             dst[3] = 255;
         }
     }
@@ -1941,16 +2601,14 @@ fn paint_toolbar(p: &mut Painter<'_>, l: &Layout, s: &ViewState<'_>, scale: u32)
         .into_iter()
         .map(|(hit, r)| (hit, Box2::at(r.x + 1., r.y + 1., r.w, r.h)))
         .collect();
+    let actions: Vec<_> = l.extra_action_controls().into_iter()
+        .map(|(hit,r)| (hit,Box2::at(r.x+1.,r.y+1.,r.w,r.h))).collect();
     for [i, j] in [[0, 1], [2, 3], [4, 5]] {
         let a = controls[i].1;
         let b = controls[j].1;
-        let width = a.w
-            + b.w
-            + if i == 2 {
-                extra.iter().map(|(_, r)| r.w).sum::<f32>()
-            } else {
-                0.
-            };
+        let width = if i == 2 {
+            a.w + b.w + extra.iter().map(|(_, r)| r.w).sum::<f32>()
+        } else { b.x + b.w - a.x };
         icons::toolbar_capsule(
             p,
             Box2::at(a.x, a.y, width, a.h),
@@ -1959,18 +2617,26 @@ fn paint_toolbar(p: &mut Painter<'_>, l: &Layout, s: &ViewState<'_>, scale: u32)
             scale,
         );
     }
+    if let Some((_,r)) = actions.iter().find(|(hit,_)| *hit==Hit::ToolbarSort) {
+        icons::toolbar_capsule(p,*r,ToolbarCapsule::Buttons,s.dark,scale);
+    }
     icons::toolbar_capsule(
         p,
         controls[6].1,
-        ToolbarCapsule::Search {
-            focused: l.w > 700 && s.search.is_some() && s.inline_edit.is_none(),
+        if controls[6].1.w <= 36. && l.w < 708 {
+            ToolbarCapsule::Buttons
+        } else {
+            ToolbarCapsule::Search {
+                focused: l.w > 700 && (s.search.is_some() || l.search_motion>0.) && s.inline_edit.is_none(),
+                expansion: if l.w>=708 {l.search_motion} else {1.},
+            }
         },
         s.dark,
         scale,
     );
 
     let ink = color(s.dark, 0x1d2026, 0xf0f0f2);
-    for (hit, r) in controls.into_iter().chain(extra) {
+    for (hit, r) in controls.into_iter().chain(extra).chain(actions) {
         if r.w <= 0. {
             continue;
         }
@@ -1982,6 +2648,8 @@ fn paint_toolbar(p: &mut Painter<'_>, l: &Layout, s: &ViewState<'_>, scale: u32)
                     && (s.selected.is_some() || !s.multi_selection.is_empty())
             }
             Hit::More => s.location != Sidebar::Trash,
+            Hit::ToolbarTags => l.toolbar_tags_enabled,
+            Hit::ToolbarSort => s.location != Sidebar::Trash,
             _ => true,
         };
         let active = matches!(
@@ -1992,88 +2660,65 @@ fn paint_toolbar(p: &mut Painter<'_>, l: &Layout, s: &ViewState<'_>, scale: u32)
                 | (Hit::Gallery, ViewStyle::Gallery)
         );
         let highlighted = s.hover == Some(hit) && enabled
-            || hit == Hit::More && matches!(s.panel, Some(Panel::More));
-        // Keep the broad interaction geometry, but reproduce the visible CSS
-        // 27px-high buttons inside their 33px pill.
+            || hit == Hit::More && matches!(s.panel, Some(Panel::More))
+            || hit == Hit::ToolbarSort && matches!(s.panel, Some(Panel::Sort));
+        // Keep generous input bounds with a 27px active segment inside the 35px pill.
         let inner = match hit {
-            Hit::Back => Box2::at(r.x + 3., r.y + 3., (r.w - 3.).max(0.), 27.),
-            Hit::Forward => Box2::at(r.x, r.y + 3., (r.w - 3.).max(0.), 27.),
-            Hit::List | Hit::Preview if r.w >= 31. => Box2::at(r.x + 5., r.y + 3., 31., 27.),
-            Hit::Grid if r.w >= 31. => Box2::at(r.x, r.y + 3., 31., 27.),
-            Hit::More if r.w >= 31. => Box2::at(r.x + 0.5, r.y + 3., 31., 27.),
-            _ => Box2::at(r.x + 2., r.y + 3., (r.w - 4.).max(0.), 27.),
+            Hit::Back => Box2::at(r.x + 3., r.y + 4., (r.w - 3.).max(0.), 27.),
+            Hit::Forward => Box2::at(r.x, r.y + 4., (r.w - 3.).max(0.), 27.),
+            Hit::Preview if r.w >= 31. => Box2::at(r.x + 5., r.y + 4., 31., 27.),
+            Hit::More if r.w >= 31. => Box2::at(r.x + 0.5, r.y + 4., 31., 27.),
+            _ => Box2::at(r.x + 2., r.y + 4., (r.w - 4.).max(0.), 27.),
         };
         if active {
             let (tint, a) = if s.dark {
-                (0xffffff, 37)
+                (0xffffff, 29)
             } else {
-                (0x656a77, 38)
+                (0x656a77, 26)
             };
             icons::toolbar_state(p, inner, tint, a, scale);
         } else if highlighted && hit != Hit::Search {
             let (tint, a) = if s.dark {
-                (0xffffff, 25)
+                (0xffffff, 20)
             } else {
-                (0x363745, 20)
+                (0x363745, 16)
             };
             icons::toolbar_state(p, inner, tint, a, scale);
         }
 
-        if hit == Hit::Forward {
-            let (tint, a) = if s.dark {
-                (0xf2f4fb, 41)
-            } else {
-                (0x20242b, 36)
-            };
-            icons::toolbar_divider(p, r.x - 1., r.y + 9., tint, a, scale);
-        }
-        if matches!(hit, Hit::Column | Hit::Gallery) {
-            // Original, crisp vector glyphs for the two new view presets.
-            // Draw one-pixel strokes and preserve the 15pt optical canvas.
-            let x = (inner.x + inner.w / 2. - 7.5).round();
-            let y = (inner.y + 13.5 - 6.).round();
-            let c = color(s.dark, 0x222325, 0xf1f1f3);
-            for r in [
-                Box2::at(x, y, 15., 1.),
-                Box2::at(x, y + 11., 15., 1.),
-                Box2::at(x, y, 1., 12.),
-                Box2::at(x + 14., y, 1., 12.),
-            ] {
-                p.fill(r, 0.4, c);
-            }
-            if hit == Hit::Column {
-                p.fill(Box2::at(x + 5., y + 1., 1., 10.), 0., c);
-                p.fill(Box2::at(x + 9., y + 1., 1., 10.), 0., c);
-            } else {
-                p.fill(Box2::at(x + 1., y + 7., 13., 1.), 0., c);
-                for i in 0..3 {
-                    p.fill(Box2::at(x + 2. + 4. * i as f32, y + 9., 2.5, 1.), 0., c);
-                }
-            }
-            continue;
+        // The reference group uses hairline separators between inactive
+        // mode segments, but never cuts across the selected segment.
+        let previous = match hit { Hit::List=>Some(ViewStyle::Grid),
+            Hit::Column=>Some(ViewStyle::List),Hit::Gallery=>Some(ViewStyle::Column),_=>None };
+        if hit == Hit::Forward || previous.is_some_and(|style| style!=l.style && !active) {
+            let (tint,a) = if s.dark {(0xf2f4fb,32)}else{(0x20242b,29)};
+            icons::toolbar_divider(p,r.x-0.5,r.y+10.,tint,a,scale);
         }
         let glyph = match hit {
             Hit::Back => G::Back,
             Hit::Forward => G::Forward,
             Hit::Grid => G::Grid,
             Hit::List => G::List,
+            Hit::Column => G::Column,
+            Hit::Gallery => G::Gallery,
+            Hit::ToolbarSort => G::Sort,
+            Hit::ToolbarTags => G::Tag,
             Hit::Preview => G::Preview,
             Hit::More => G::More,
             Hit::Search => {
-                let gx = if r.w <= 36. {
-                    r.x + r.w / 2.
-                } else {
-                    r.x + 16.5
-                };
+                let expansion=if l.w>=708 {l.search_motion} else if r.w<=36. {0.} else {1.};
+                let gx = r.x + if l.w>=708 {
+                    17.5 + (16.5-17.5)*expansion
+                } else if r.w<=36. { r.w/2. } else {16.5};
                 toolbar_glyph::draw(
                     p,
                     gx,
-                    r.y + 16.5,
-                    13.,
+                    r.y + r.h / 2.,
+                    19.,
                     scale,
                     G::Search,
-                    color(s.dark, 0x666970, 0xb1b1ba),
-                    0.86,
+                    mix(color(s.dark,0x222325,0xf1f1f3),color(s.dark,0x666970,0xb1b1ba),expansion),
+                    1. - 0.14*expansion,
                 );
                 if r.w > 36. {
                     let text = s.search.filter(|v| !v.is_empty()).unwrap_or("Поиск");
@@ -2083,6 +2728,10 @@ fn paint_toolbar(p: &mut Painter<'_>, l: &Layout, s: &ViewState<'_>, scale: u32)
                     } else {
                         color(s.dark, 0x666970, 0xb1b1ba)
                     };
+                    // A closing field and a newly available text slot fade
+                    // with its glass pose, rather than popping at 36 px.
+                    let fade=if l.w>=708 {(l.search_motion*2.).clamp(0.,1.)} else {1.};
+                    let ink=mix(color(s.dark,0xf3f7fc,0x383b42),ink,fade);
                     p.text(&text, r.x + 29., r.y + 20., 12., false, ink);
                 }
                 continue;
@@ -2099,28 +2748,47 @@ fn paint_toolbar(p: &mut Painter<'_>, l: &Layout, s: &ViewState<'_>, scale: u32)
             0.35
         };
         let glyph_ink = color(s.dark, 0x222325, 0xf1f1f3);
+        let factor=if matches!(hit,Hit::ToolbarSort|Hit::ToolbarTags) {l.toolbar_action_factor()}else{1.};
         toolbar_glyph::draw(
             p,
-            inner.x + inner.w * 0.5,
+            inner.x + inner.w * 0.5 - if hit==Hit::ToolbarSort {4.5*factor} else {0.},
             inner.y + 13.5,
-            15.,
+            19.*factor,
             scale,
             glyph,
             glyph_ink,
-            opacity,
+            opacity*factor,
         );
+        if hit == Hit::ToolbarSort {
+            toolbar_glyph::draw(p, r.x+r.w-10.*factor, r.y+r.h/2., 10.*factor, scale,
+                G::ChevronDown,glyph_ink,opacity*factor);
+        }
     }
 
     let start = controls[1].1.x + controls[1].1.w + 8.;
     let end = controls[2].1.x - 5.;
-    let size = if l.w > 700 { 14. } else { 12. };
+    let mut size = if l.w > 700 { 14. } else { 12. };
     let badge = l.w > 505 && end - start >= 36.;
+    let tag_color=if let Some(Hit::TagCollection(i))=l.virtual_sidebar_selection{
+        [0xff5852,0xff9b3a,0xf5cb30,0x4fc25d,0x4c9bf4,0xb172e0,0x95969e].get(i as usize).copied()
+    }else{None};
     let text_start = if badge {
-        toolbar_glyph::folder_badge(p, Box2::at(start, 23., 16., 12.), scale, s.focused);
-        start + 22.
+        if let Some(c)=tag_color{
+            p.fill(Box2::at(start+1.,23.5,10.,10.),5.,rgb(c));
+            start+16.
+        }else{
+            start
+        }
     } else {
         start
     };
+    // Leave all input controls where they were. Only short tag labels may
+    // reduce their typography slightly to fit alongside the actual color dot.
+    if tag_color.is_some()&&s.title.chars().count()<=9{
+        let available=(end-text_start).max(1.);
+        let desired=p.measure(s.title,size,true);
+        if desired>available {size=(size*available/desired).max(11.5);}
+    }
     let title = clip_text(p, s.title, size, end - text_start, true);
     let title_ink = if s.focused {
         ink
@@ -2130,14 +2798,132 @@ fn paint_toolbar(p: &mut Painter<'_>, l: &Layout, s: &ViewState<'_>, scale: u32)
     draw_tracked_title(p, &title, text_start, size, title_ink);
 }
 
+fn paint_tabs(p: &mut Painter<'_>, l: &Layout, s: &ViewState<'_>, pal: ChromePalette) {
+    if l.tab_height == 0. { return; }
+    // The strip is its own matte layer over content; no sampling outside
+    // this client and no fabricated tabs on the one-tab default.
+    p.fill(Box2::at(l.rail, HEADER_HEIGHT, l.w as f32 - l.rail, l.tab_height),
+        0., color(s.dark, 0xf2f2f3, 0x25262b));
+    p.fill(Box2::at(l.rail + 5., HEADER_HEIGHT + 3., l.w as f32 - l.rail - 38.,
+        l.tab_height - 6.), 10., color(s.dark, 0xe6e7e9, 0x383a40));
+    for (idx, rect, close) in l.tab_slots() {
+        let (id, title, active) = &l.tabs[idx];
+        if *active {
+            p.fill(rect, 10., color(s.dark, 0xfcfcfd, 0x55575f));
+        } else if s.hover == Some(Hit::Tab(*id)) {
+            p.fill(rect, 10., color(s.dark, 0xdadce0, 0x464850));
+        }
+        if s.hover == Some(Hit::CloseTab(*id)) {
+            p.fill(close, 6., color(s.dark, 0xd2d4d8, 0x666872));
+        }
+        p.center("×", close.x + close.w * 0.5, close.y + 11.5,
+            13., false, pal.muted);
+        let left = close.x + close.w + 2.;
+        let width = (rect.x + rect.w - left - 4.).max(1.);
+        let name = clip_text(p, title, 11., width, *active);
+        p.center(&name, left + width * 0.5, rect.y + 15., 11., *active,
+            if *active { pal.ink } else { pal.muted });
+    }
+    if let Some(r) = l.new_tab_button() {
+        p.fill(r, 10., if s.hover == Some(Hit::NewTab) {
+            color(s.dark, 0xdadce0, 0x464850)
+        } else { color(s.dark, 0xe6e7e9, 0x383a40) });
+        let cx = r.x + r.w * 0.5;
+        let cy = r.y + r.h * 0.5;
+        p.fill(Box2::at(cx - 4., cy - 0.5, 8., 1.), 0.5, pal.ink);
+        p.fill(Box2::at(cx - 0.5, cy - 4., 1., 8.), 0.5, pal.ink);
+    }
+    p.fill(Box2::at(l.rail, l.content_top() - 1., l.w as f32 - l.rail, 1.), 0., pal.rail_edge);
+}
+
+fn paint_sidebar(
+    p:&mut Painter<'_>,l:&Layout,s:&ViewState<'_>,pal:ChromePalette,scale:u32
+){
+    for (section,label,r) in l.section_headers(){
+        let label=clip_text(p,label,10.8,(r.w-17.).max(1.),true);
+        p.text(&label,r.x+4.,r.y+15.,10.8,true,pal.muted);
+        let collapsed=l.collapsed(section);
+        if l.sidebar_interactive&&(collapsed||s.hover==Some(Hit::SidebarSection(section))){
+            // Finder shows the disclosure chevron on hover, retaining a
+            // right-pointing arrow for collapsed sections.
+            use tiny_skia::{Color,LineCap,LineJoin,Paint,PathBuilder,Stroke,Transform};
+            let cx=r.x+r.w-8.;let cy=r.y+10.;
+            let mut path=PathBuilder::new();
+            if collapsed{path.move_to(cx-2.,cy-3.);path.line_to(cx+1.5,cy);path.line_to(cx-2.,cy+3.);}
+            else{path.move_to(cx-3.,cy-2.);path.line_to(cx,cy+1.5);path.line_to(cx+3.,cy-2.);}
+            if let Some(path)=path.finish(){
+                let [red,green,blue]=pal.muted;
+                let mut paint=Paint::default();paint.set_color(Color::from_rgba8(red,green,blue,255));paint.anti_alias=true;
+                let stroke=Stroke{width:1.4,line_cap:LineCap::Round,line_join:LineJoin::Round,..Default::default()};
+                p.pixmap_mut().stroke_path(&path,&paint,&stroke,Transform::from_scale(scale as f32,scale as f32),None);
+            }
+        }
+    }
+    for (i, side) in SIDES.into_iter().enumerate() {
+        if match side{
+            Sidebar::Locations=>!l.storage_enabled||l.collapsed(SidebarSection::Locations),
+            Sidebar::Trash=>l.collapsed(SidebarSection::Locations),
+            _=>l.collapsed(SidebarSection::Favorites),
+        }{continue;}
+        let rect=l.side(i);
+        if !l.sidebar_row_visible(rect){continue;}
+        let trash=side==Sidebar::Trash;
+        let current=side==s.location&&!l.virtual_location()&&!l.favorites.iter().any(|(_,selected)|*selected);
+        if current||s.hover==Some(Hit::Sidebar(side)){
+            p.fill(rect,if trash{5.}else{6.},if current&&trash{color(s.dark,0xd9dadb,0x444649)}
+                else if current{pal.selection}else{color(s.dark,0xe6e7ea,0x33353a)});
+        }
+        chrome_icon(p,side,rect.x+9.,rect.y+if trash{13.}else{12.},scale,
+            if matches!(side,Sidebar::Locations|Sidebar::Trash){color(s.dark,0x6e747d,0xa0a4ac)}
+            else{color(s.dark,0x3277cb,0x81ade7)});
+        let name=clip_text(p,sidebar_label(side),12.,rect.w-24.,current);
+        p.text(&name,rect.x+20.,rect.y+if trash{17.}else{16.},12.,current,pal.ink);
+    }
+    for (hit,r) in l.favorite_slots(){
+        let Hit::Favorite(i)=hit else{continue;};
+        let (label,current)=(&l.favorites[i].0[..],l.favorites[i].1&&!l.virtual_location());
+        if current||s.hover==Some(hit){p.fill(r,6.,if current{pal.selection}else{color(s.dark,0xe6e7ea,0x33353a)});}
+        chrome_icon(p,Sidebar::Documents,r.x+9.,r.y+11.5,scale,color(s.dark,0x3277cb,0x81ade7));
+        let label=clip_text(p,label,11.5,r.w-24.,current);
+        p.text(&label,r.x+20.,r.y+16.,11.5,current,pal.ink);
+    }
+    const TAGS:[(&str,u32);7]=[("Красный",0xff5852),("Оранжевый",0xff9b3a),("Жёлтый",0xf5cb30),("Зелёный",0x4fc25d),("Синий",0x4c9bf4),("Фиолетовый",0xb172e0),("Серый",0x95969e)];
+    for (hit,r) in l.section_slots(){
+        let selected=l.virtual_sidebar_selection==Some(hit);
+        if selected||s.hover==Some(hit){p.fill(r,6.,if selected{pal.selection}else{color(s.dark,0xe6e7ea,0x33353a)});}
+        let label=match hit{
+            Hit::TagCollection(i)=>{let (name,c)=TAGS[i as usize];p.fill(Box2::at(r.x+4.,r.y+6.,11.,11.),5.5,rgb(c));name}
+            Hit::SmartFolder(i)=>{chrome_icon(p,Sidebar::Documents,r.x+9.,r.y+11.5,scale,color(s.dark,0x8d61b9,0xbda0ed));&l.smart_names[i]}
+            _=>continue
+        };
+        let label=clip_text(p,label,11.5,r.w-24.,selected);p.text(&label,r.x+20.,r.y+16.,11.5,selected,pal.ink);
+    }
+    let max=l.sidebar_max_scroll();
+    if l.sidebar_indicator>0&&max>0. {
+        let track=(l.h as f32-HEADER_HEIGHT-7.).max(1.);
+        let thumb=(track*track/(track+max)).clamp(18.,track);
+        let top=HEADER_HEIGHT+1.+(track-thumb)*l.sidebar_scroll/max;
+        if let Some(path)=ql_round_path(Box2::at(l.rail-5.,top,3.,thumb),1.5){
+            let [r,g,b]=color(s.dark,0xc6c8cc,0x585b64);
+            let mut paint=tiny_skia::Paint::default();
+            paint.set_color_rgba8(r,g,b,l.sidebar_indicator);
+            paint.anti_alias=true;
+            p.pixmap_mut().fill_path(&path,&paint,tiny_skia::FillRule::Winding,
+                tiny_skia::Transform::from_scale(scale as f32,scale as f32),None);
+        }
+    }
+}
+
 fn paint_chrome(
     p: &mut Painter<'_>,
     l: &Layout,
     s: &ViewState<'_>,
     pal: ChromePalette,
     scale: u32,
+    fonts:&Fonts,
 ) {
     paint_toolbar(p, l, s, scale);
+    paint_tabs(p, l, s, pal);
 
     let hovered = s.hover.and_then(|h| {
         if let Hit::Chrome(c) = h {
@@ -2152,51 +2938,36 @@ fn paint_chrome(
         hover: hovered,
         maximized: s.maximized,
     });
-    p.text("Избранное", 12., 62., 10.8, true, pal.muted);
-    for (i, side) in SIDES.into_iter().enumerate() {
-        let rect = l.side(i);
-        let trash = side == Sidebar::Trash;
-        if trash {
-            p.text("Расположение", 12., rect.y - 7., 10.8, true, pal.muted);
+    // Sidebar rows can move smoothly underneath the fixed titlebar. Seed a
+    // rail-sized layer with the real background so Painter's opaque glyph
+    // antialiasing blends correctly, paint at the original coordinates, then
+    // replace only the clipped viewport pixels (not the titlebar or edge).
+    if l.extended_sidebar(){
+        if let Some(mut rail)=Painter::new(l.rail.ceil() as u32,l.h,scale,fonts){
+            let full=p.pixmap_mut();
+            let stride=full.width() as usize*4;
+            let rail_stride=rail.pixmap_mut().width() as usize*4;
+            for (src,dst) in full.data().chunks_exact(stride).zip(rail.pixmap_mut().data_mut().chunks_exact_mut(rail_stride)){
+                dst.copy_from_slice(&src[..rail_stride]);
+            }
+            paint_sidebar(&mut rail,l,s,pal,scale);
+            let rail=rail.finish();
+            let clip_top=HEADER_HEIGHT as usize*scale as usize;
+            let clip_bottom=l.h.saturating_sub(4) as usize*scale as usize;
+            let clip_bytes=l.rail.floor().max(1.) as usize*scale as usize*4-scale as usize*4;
+            let full=p.pixmap_mut();
+            for y in clip_top..clip_bottom{
+                full.data_mut()[y*stride..y*stride+clip_bytes]
+                    .copy_from_slice(&rail.data()[y*rail_stride..y*rail_stride+clip_bytes]);
+            }
         }
-        let current = side == s.location;
-        if current || s.hover == Some(Hit::Sidebar(side)) {
-            p.fill(
-                rect,
-                if trash { 5. } else { 6. },
-                if current && trash {
-                    color(s.dark, 0xd9dadb, 0x444649)
-                } else if current {
-                    pal.selection
-                } else {
-                    color(s.dark, 0xe6e7ea, 0x33353a)
-                },
-            );
-        }
-        chrome_icon(
-            p,
-            side,
-            rect.x + 9.,
-            rect.y + if trash { 13. } else { 12. },
-            scale,
-            color(s.dark, 0x3277cb, 0x81ade7),
-        );
-        let name = clip_text(p, sidebar_label(side), 12., rect.w - 24., current);
-        p.text(
-            &name,
-            rect.x + 20.,
-            rect.y + if trash { 17. } else { 16. },
-            12.,
-            current,
-            pal.ink,
-        );
-    }
+    } else {paint_sidebar(p,l,s,pal,scale);}
 
-    if l.style == ViewStyle::List && l.body_end > 54. {
-        let r = Box2::at(l.rail + l.left, HEADER_HEIGHT, l.cell_w, 28.);
+    if l.style == ViewStyle::List && l.body_end > l.content_top() {
+        let r = Box2::at(l.rail + l.left, l.content_top(), l.cell_w, 28.);
         let join = color(s.dark, 0xfafafa, 0x222327);
         p.fill(
-            Box2::at(l.rail, HEADER_HEIGHT, l.w as f32 - l.rail, 28.),
+            Box2::at(l.rail, l.content_top(), l.w as f32 - l.rail, 28.),
             0.,
             join,
         );
@@ -2265,14 +3036,21 @@ fn paint_chrome(
         scale,
         pal.muted,
     );
-    let trail = if s.location == Sidebar::Trash {
+    let trail = if l.virtual_location(){
+        s.title.to_owned()
+    } else if s.location == Sidebar::Trash {
         "Veyra Disk  ›  Корзина".to_owned()
+    } else if s.location == Sidebar::Locations {
+        if s.title == "Компьютер" { "Компьютер".to_owned() }
+        else { format!("Компьютер  ›  {}", s.title) }
     } else if s.title == "Домой" {
         "Домой".to_owned()
     } else {
         format!("Домой  ›  {}", s.title)
     };
-    let crumb = clip_text(p, &trail, 10.5, l.w as f32 - l.rail - 34., false);
+    let storage_buttons = l.storage_buttons();
+    let footer_right = storage_buttons.first().map_or(l.w as f32, |(_, r)| r.x - 6.);
+    let crumb = clip_text(p, &trail, 10.5, footer_right - l.rail - 34., false);
     p.text(
         &crumb,
         l.rail + 23.,
@@ -2284,10 +3062,10 @@ fn paint_chrome(
     let count = format!("Объектов: {}", s.entries.len());
     let status = s.open_status.filter(|_| l.w as f32 > l.rail + 8.);
     let text = status.map_or(count.as_str(), |status| status.text);
-    let footer = clip_text(p, text, 10.5, l.w as f32 - l.rail - 16., false);
+    let footer = clip_text(p, text, 10.5, footer_right - l.rail - 16., false);
     p.center(
         &footer,
-        (l.rail + l.w as f32) * 0.5,
+        (l.rail + footer_right) * 0.5,
         l.body_end + l.path_h + 12.,
         10.5,
         false,
@@ -2297,6 +3075,14 @@ fn paint_chrome(
             pal.muted
         },
     );
+    for (hit, rect) in storage_buttons {
+        let label = match hit { Hit::Storage(action) => action.label(),
+            Hit::CrossCopy => "Копировать", Hit::CrossPaste => "Вставить", _ => continue };
+        let hover = s.hover == Some(hit) && !l.storage_busy;
+        p.fill(rect, 8., if hover { pal.accent } else { color(s.dark, 0xe3e5e8, 0x383b43) });
+        let ink = if hover { rgb(0xffffff) } else if l.storage_busy { pal.muted } else { pal.ink };
+        p.center(label, rect.x + rect.w * 0.5, rect.y + 16., 11., true, ink);
+    }
 }
 
 fn ql_round_path(r: Box2, radius: f32) -> Option<tiny_skia::Path> {
@@ -2995,6 +3781,40 @@ fn paint_group_copy(
     }
 }
 
+fn paint_toolbar_menu_surface(p:&mut Painter<'_>,r:Box2,dark:bool,scale:u32,cache:&mut crate::context_menu::ContextBackdrop) {
+    // Reuse the actual Files context-menu blur, not a solid rectangle.
+    let tile=veyra_shell::ControlGlassTile{x:r.x,y:r.y,width:r.w,height:r.h,radius:11.};
+    let live=crate::context_menu::blur_menu_surface(p.pixmap_mut(),tile,scale,dark,cache);
+    // Soft, bounded outer shadow (no shadow painted over the glass itself).
+    let k=scale as f32;
+    let pix=p.pixmap_mut();let w=pix.width() as usize;let h=pix.height() as usize;
+    let x0=((r.x-14.)*k).floor().max(0.) as usize;
+    let x1=((r.x+r.w+14.)*k).ceil().min(w as f32) as usize;
+    let y0=((r.y-12.)*k).floor().max(0.) as usize;
+    let y1=((r.y+r.h+20.)*k).ceil().min(h as f32) as usize;
+    for py in y0..y1 {for px in x0..x1 {
+        let x=(px as f32+0.5)/k;let y=(py as f32+0.5)/k;
+        let d=rounded_distance(r,11.,x,y);
+        let outside=(0.5+d*k).clamp(0.,1.);
+        if outside==0. {continue;}
+        let shade=outside*shadow_coverage(rounded_distance(r,11.,x,y-3.),5.)*if dark{0.27}else{0.14};
+        let i=(py*w+px)*4;
+        for c in &mut pix.data_mut()[i..i+3] {*c=(f32::from(*c)*(1.-shade)).round() as u8;}
+    }}
+    let (tone,alpha)=match (dark,live) {
+        (false,true)=>(0xf3f7fc,173),(true,true)=>(0x1f2229,176),
+        (false,false)=>(0xf0f4f8,255),(true,false)=>(0x292c34,255),
+    };
+    rounded_tint(p,r,11.,rgb(tone),alpha,scale);
+    if let Some(path)=ql_round_path(r.inset(0.5),10.5) {
+        use tiny_skia::{Color,Paint,Stroke,Transform};
+        let mut paint=Paint::default();
+        paint.set_color(if dark {Color::from_rgba8(255,255,255,24)}else{Color::from_rgba8(35,40,50,24)});
+        p.pixmap_mut().stroke_path(&path,&paint,&Stroke{width:1.,..Default::default()},
+            Transform::from_scale(k,k),None);
+    }
+}
+
 fn paint_panel(
     p: &mut Painter<'_>,
     l: &Layout,
@@ -3002,25 +3822,53 @@ fn paint_panel(
     pal: ChromePalette,
     scale: u32,
     backdrop: &mut QuickLookBackdrop,
+    menu_backdrop: &mut crate::context_menu::ContextBackdrop,
 ) {
     let Some(panel) = &s.panel else { return };
+    if matches!(panel, Panel::Sort) {
+        let r=l.sort_menu_bounds();
+        paint_toolbar_menu_surface(p,r,s.dark,scale,menu_backdrop);
+        let k=r.h/274.;
+        let head_fs=(11.*k).max(9.);
+        p.text("Сортировка",r.x+12.,r.y+18.*k,head_fs,true,pal.muted);
+        p.fill(Box2::at(r.x+10.,r.y+129.*k,r.w-20.,1.),0.,pal.rail_edge);
+        p.text("Группировка",r.x+12.,r.y+147.*k,head_fs,true,pal.muted);
+        for (hit,row) in l.sort_menu_rows() {
+            let (label,active,direction)=match hit{
+                Hit::Sort(key)=>(match key{SortKey::Name=>"По имени",SortKey::Modified=>"По дате изменения",
+                    SortKey::Kind=>"По типу",SortKey::Size=>"По размеру"},l.sort.key==key,
+                    (l.sort.key==key).then_some(if l.sort.descending{"↓"}else{"↑"})),
+                Hit::Group(key)=>(key.label(),l.group==key,None),
+                _=>continue,
+            };
+            let hover=s.hover==Some(hit);
+            if hover {p.fill(row,5.,pal.accent);}
+            let ink=if hover {rgb(0xffffff)}else{pal.ink};
+            let fs=(13.*k).max(10.);
+            let baseline=row.y+row.h*0.5+fs*0.35;
+            if active {
+                p.text("✓",row.x+8.,baseline,fs,false,ink);
+                if let Some(direction)=direction{p.text(direction,row.x+row.w-19.,baseline,fs,false,ink);}
+            }
+            let label=clip_text(p,label,fs,(row.w-50.).max(12.),false);
+            p.text(&label,row.x+28.,baseline,fs,false,ink);
+        }
+        return;
+    }
     if matches!(panel, Panel::More) {
         let r = l.panel_bounds(false);
-        p.fill(
-            Box2::at(r.x - 2., r.y + 3., r.w + 4., r.h + 1.),
-            12.,
-            color(s.dark, 0xe1e1e9, 0x171921),
-        );
-        p.fill(r, 11., pal.rail_edge);
-        p.fill(r.inset(1.), 10., color(s.dark, 0xf8f9fb, 0x282a31));
+        paint_toolbar_menu_surface(p,r,s.dark,scale,menu_backdrop);
         for ((hit, row), label) in l.menu_rows().into_iter().zip([
             "Предпросмотр",
             "Сведения о выделенном файле",
             "Поиск в папке",
             "Колонки      Ctrl+3",
             "Галерея      Ctrl+4",
+            "Сортировка…",
+            "Теги…",
         ]) {
-            let enabled = matches!(hit, Hit::Search | Hit::Column | Hit::Gallery)
+            let enabled = matches!(hit, Hit::Search | Hit::Column | Hit::Gallery | Hit::ToolbarSort)
+                || (hit==Hit::ToolbarTags && l.toolbar_tags_enabled)
                 || (hit == Hit::Preview && (s.selected.is_some() || !s.multi_selection.is_empty()))
                 || (hit == Hit::Details && s.selected.is_some() && s.multi_selection.is_empty());
             let hover = s.hover == Some(hit) && enabled;
@@ -3040,7 +3888,7 @@ fn paint_panel(
             p.text(
                 &text,
                 row.x + 8.,
-                row.y + 16.,
+                row.y + row.h*0.5 + 4.5,
                 13.,
                 false,
                 if hover {
@@ -3053,7 +3901,7 @@ fn paint_panel(
             );
         }
         p.fill(
-            Box2::at(r.x + 11., r.y + 56., r.w - 22., 1.),
+            Box2::at(r.x + 11., r.y + 56.*(r.h/if l.direct_toolbar_actions(){141.}else{193.}), r.w - 22., 1.),
             0.,
             pal.rail_edge,
         );
@@ -3065,7 +3913,7 @@ fn paint_panel(
             return;
         }
         Panel::Details(e) => ("Сведения", e),
-        Panel::More => return,
+        Panel::More | Panel::Sort => return,
     };
     let r = l.panel_bounds(true);
     let close = l.panel_close();
@@ -3155,9 +4003,25 @@ pub fn render(
     }
     seed_toolbar_backdrop(&mut p, layout, scale, state.dark);
     paint_content(&mut p, layout, state, pal, scale);
+    // Draw bounded color dots inside the actual visible item geometry.
+    // Do not overlap header/toolbar/rail or cover hidden rows.
+    for (i,colors) in &layout.tags{
+        if *i>=state.entries.len()||colors.is_empty(){continue;}
+        let r=layout.entry(*i);let count=colors.len().min(7);
+        let (x,y)=if layout.style==ViewStyle::Grid||layout.style==ViewStyle::Gallery{
+            (r.x+r.w-8.-count as f32*7.,r.y+6.)
+        }else if layout.style==ViewStyle::Column{
+            (r.x+r.w-19.-count as f32*7.,r.y+r.h*0.5-3.)
+        }else{(list_columns(layout,r)[1]-6.-count as f32*7.,r.y+r.h*0.5-3.)};
+        if (layout.style==ViewStyle::Grid||layout.style==ViewStyle::Gallery||x>=r.x+32.)
+            && x>=layout.rail&&y>=layout.body_visible_top()&&y+6.<=layout.body_end
+            && x+count as f32*7.<=if layout.style==ViewStyle::Gallery{layout.gallery_right()}else{layout.w as f32}{
+            for (j,c) in colors.iter().take(count).enumerate(){p.fill(Box2::at(x+j as f32*7.,y,6.,6.),3.,rgb(*c));}
+        }
+    }
     paint_glass(&mut p, layout, scale, state, cache);
-    paint_chrome(&mut p, layout, state, pal, scale);
-    paint_panel(&mut p, layout, state, pal, scale, &mut cache.quick_look);
+    paint_chrome(&mut p, layout, state, pal, scale, fonts);
+    paint_panel(&mut p, layout, state, pal, scale, &mut cache.quick_look, &mut cache.toolbar_menu);
     if let Some(group) = state.group_copy {
         paint_group_copy(&mut p, layout, state, group, pal, scale);
     }
@@ -3168,6 +4032,157 @@ pub fn render(
 mod tests {
     use super::*;
 
+    #[test]
+    fn extended_sidebar_scroll_reaches_all_tag_smart_and_pin_rows(){
+        let make=|scroll|Layout::new(708,413,ViewStyle::Grid,0,0.).with_storage(true,false)
+            .with_organizer(true,(0..8).map(|i|(format!("Folder {i}"),false)).collect(),vec![])
+            .with_sidebar_sections(true,true,vec!["Saved".into()],scroll);
+        let max=make(0.).sidebar_max_scroll();
+        let mut seen=Vec::new();
+        for scroll in (0..=max.ceil() as usize).step_by(10).chain(std::iter::once(max.ceil() as usize)){
+            let l=make(scroll as f32);
+            for (hit,r) in l.favorite_slots().into_iter().chain(l.section_slots()){
+                // Partial rows stay painted and clickable in the visible
+                // viewport, never in the titlebar or below the clip.
+                let clip=l.sidebar_clip(r).expect("intersecting visible row");
+                assert!(clip.y>=HEADER_HEIGHT&&clip.y+clip.h<=409.);
+                assert_eq!(l.hit((f64::from(clip.x+clip.w/2.),f64::from(clip.y+clip.h/2.))),Some(hit));
+                if !seen.contains(&hit){seen.push(hit);}
+            }
+        }
+        for i in 0..8{assert!(seen.contains(&Hit::Favorite(i)));}
+        for i in 0..7{assert!(seen.contains(&Hit::TagCollection(i)));}
+        assert!(seen.contains(&Hit::SmartFolder(0)));
+        assert!(!seen.contains(&Hit::ManageFavorites)&&!seen.contains(&Hit::ManageSmartFolders));
+    }
+    #[test]
+    fn collapsed_sidebar_reflows_without_hidden_hits(){
+        let make=|mask,scroll| Layout::new(708,413,ViewStyle::Grid,0,0.)
+            .with_storage(true,false)
+            .with_organizer(true,vec![("Pinned folder".into(),false)],vec![])
+            .with_sidebar_sections(true,true,vec!["Saved".into()],scroll)
+            .with_sidebar_state(mask,0);
+        let all=make(0,0.);
+        let collapsed=make(SidebarSection::Favorites.bit()|SidebarSection::Locations.bit()|SidebarSection::Tags.bit(),10000.);
+        assert!(collapsed.sidebar_scroll()<=collapsed.sidebar_max_scroll());
+        assert!(collapsed.sidebar_max_scroll()<all.sidebar_max_scroll());
+        assert!(collapsed.favorite_slots().is_empty());
+        assert!(collapsed.section_slots().is_empty());
+        let sections=collapsed.section_headers();
+        for(section,_,r) in sections {
+            let rr=collapsed.sidebar_clip(r).unwrap();
+            assert_eq!(collapsed.hit((rr.x as f64+4.,(rr.y+rr.h/2.) as f64)),Some(Hit::SidebarSection(section)));
+        }
+        let blank=make(0,79.);
+        let partial=blank.section_headers().into_iter().find(|(_,_,r)|r.y<HEADER_HEIGHT&&r.y+r.h>HEADER_HEIGHT);
+        if let Some((section,_,r))=partial{
+            assert_eq!(blank.hit((10.,f64::from((HEADER_HEIGHT+r.y+r.h)/2.))),Some(Hit::SidebarSection(section)));
+        }
+    }
+    #[test]
+    fn merged_favorites_drop_zero_pins_and_saved_searches_share_section(){
+        let make=|pins:Vec<(String,bool)>,mask| Layout::new(708,413,ViewStyle::Grid,0,0.)
+            .with_storage(true,false)
+            .with_organizer(true,pins,vec![])
+            .with_sidebar_sections(true,true,vec!["Saved".into()],0.)
+            .with_sidebar_state(mask,0);
+        let empty=make(vec![],0);
+        assert_eq!(empty.favorite_drop_at((80.,168.)).map(|(gap,_)|gap),Some(0));
+        assert_eq!(empty.favorite_slots().len(),0);
+        assert_eq!(empty.hit((80.,178.)),Some(Hit::SmartFolder(0)));
+        let open=make(vec![("A".into(),false),("B".into(),true)],0);
+        assert_eq!(open.hit((80.,178.)),Some(Hit::Favorite(0)));
+        assert_eq!(open.hit((80.,202.)),Some(Hit::Favorite(1)));
+        assert_eq!(open.hit((80.,226.)),Some(Hit::SmartFolder(0)));
+        assert_eq!(open.locations_top(),266.);
+        let headers=open.section_headers();
+        assert_eq!(headers.iter().map(|(s,_,_)|*s).collect::<Vec<_>>(),
+            vec![SidebarSection::Favorites,SidebarSection::Locations,SidebarSection::Tags]);
+        assert_eq!(open.favorite_drop_at((80.,216.)).map(|(gap,_)|gap),Some(2));
+        assert!(open.favorite_drop_at((80.,252.)).is_none());
+        let closed=make(vec![("A".into(),false),("B".into(),false)],SidebarSection::Favorites.bit());
+        assert!(closed.favorite_slots().is_empty());
+        assert!(closed.section_slots().iter().all(|(h,_)|!matches!(h,Hit::SmartFolder(_))));
+        assert!(closed.favorite_drop_at((80.,168.)).is_none());
+        assert_eq!(closed.locations_top(),94.);
+    }
+    #[test]
+    fn sidebar_clipped_raster_and_overlay_both_themes_and_dpr(){
+        let Ok(fonts)=Fonts::load()else{return};
+        let make=|scroll,indicator|Layout::new(708,413,ViewStyle::Grid,0,0.)
+            .with_storage(true,false)
+            .with_organizer(true,(0..8).map(|i|(format!("Folder {i}"),false)).collect(),vec![])
+            .with_sidebar_sections(true,true,(0..8).map(|i|format!("Smart {i}")).collect(),scroll)
+            .with_sidebar_state(0,indicator)
+            .with_virtual_sidebar_selection(Some(Hit::TagCollection(0)));
+        let initial=make(0.,0);
+        // Position a red dot across the top clip: the bottom half remains visible.
+        let scroll=initial.smart_top()+8.-HEADER_HEIGHT;
+        let hidden=make(scroll,0);
+        assert!((hidden.sidebar_scroll()-scroll).abs()<1.);
+        let shown=make(scroll,255);
+        let fading=make(scroll,128);
+        assert_eq!(hidden.hit((17.,HEADER_HEIGHT as f64+2.)),Some(Hit::SmartFolder(0)));
+        for dark in [false,true]{
+            for scale in [1,2]{
+                let state=ViewState{
+                    dark,focused:true,window_active:true,maximized:false,hover:None,
+                    location:Sidebar::Home,title:"Красный",entries:&[],selected:None,multi_selection:&[],
+                    inline_edit:None,back:true,forward:false,search:None,panel:None,preview_content:None,
+                    open_status:None,group_copy:None,
+                };
+                // Opaque widget glyphs must be painted against the actual
+                // backdrop, not transparent black. Compare the clipped rail
+                // against direct opaque paint at identical coordinates.
+                let pal=ChromePalette::new(dark);
+                let mut direct=Painter::new(708,413,scale,&fonts).unwrap();
+                direct.window_chrome(pal,hidden.rail);
+                paint_sidebar(&mut direct,&hidden,&state,pal,scale);
+                let direct=direct.finish();
+                let mut composed=Painter::new(708,413,scale,&fonts).unwrap();
+                composed.window_chrome(pal,hidden.rail);
+                paint_chrome(&mut composed,&hidden,&state,pal,scale,&fonts);
+                let composed=composed.finish();
+                for y in 54*scale..409*scale{
+                    for x in 8*scale..145*scale{assert_eq!(direct.pixel(x,y),composed.pixel(x,y),"clipped glyph differs from normal opaque rail at {scale}x ({x},{y})");}
+                }
+                let mut cache=GlassCache::default();
+                let top=render(&initial,scale,&fonts,&state,&mut cache).unwrap();
+                let idle=render(&hidden,scale,&fonts,&state,&mut cache).unwrap();
+                let active=render(&shown,scale,&fonts,&state,&mut cache).unwrap();
+                let middle=render(&fading,scale,&fonts,&state,&mut cache).unwrap();
+                assert!((54*scale..409*scale).any(|y|(143*scale..146*scale).any(|x|{
+                    let a=idle.pixel(x,y).unwrap().red();
+                    let b=active.pixel(x,y).unwrap().red();
+                    let c=middle.pixel(x,y).unwrap().red();
+                    a.min(b)<c&&c<a.max(b)
+                })),"fade opacity must produce intermediate actual pixels");
+                let edge=HEADER_HEIGHT as u32*scale;
+                for y in 0..edge {
+                    for x in 5*scale..145*scale {assert_eq!(idle.pixel(x,y),top.pixel(x,y),"sidebar escaped titlebar clip");}
+                }
+                assert!((edge..edge+10*scale).any(|y|(12*scale..23*scale).any(|x|idle.pixel(x,y)!=top.pixel(x,y))),
+                    "partial smart row wasn't rendered");
+                assert!((edge..409*scale).any(|y|(143*scale..146*scale).any(|x|idle.pixel(x,y)!=active.pixel(x,y))),
+                    "overlay did not appear at {scale}x");
+                for y in 0..413*scale {
+                    for x in 148*scale..708*scale {assert_eq!(idle.pixel(x,y),active.pixel(x,y),"indicator changed content pane");}
+                }
+            }
+        }
+    }
+    #[test]
+    fn favorite_slots_fit_and_share_hit_geometry(){
+        for (w,h) in [(380,230),(708,413),(1000,670)]{
+            let l=Layout::new(w,h,ViewStyle::Grid,0,0.).with_storage(true,false)
+                .with_organizer(true,(0..8).map(|i|(format!("Folder {i}"),false)).collect(),vec![]);
+            for (hit,r) in l.favorite_slots(){
+                let rr=l.sidebar_clip(r).unwrap();
+                assert!(rr.y+rr.h<=h as f32&&rr.x+rr.w<=l.rail);
+                assert_eq!(l.hit((f64::from(rr.x+rr.w/2.),f64::from(rr.y+rr.h/2.))),Some(hit));
+            }
+        }
+    }
     #[test]
     fn thumbnail_requests_use_existing_visible_grid_icon_box_only() {
         for (w, h) in [(708, 413), (390, 300), (1000, 670)] {
@@ -3497,17 +4512,17 @@ mod tests {
         let layout = Layout::new(708, 413, ViewStyle::Grid, 0, 0.);
         let hit = layout.controls();
         let visual = visual_toolbar_controls(&layout);
-        assert_eq!((hit[0].1.x, hit[0].1.y, hit[0].1.w), (160., 11., 30.));
+        assert_eq!((hit[0].1.x, hit[0].1.y, hit[0].1.w), (160., 10., 35.));
         assert_eq!(
             (visual[0].1.x, visual[0].1.y, visual[0].1.w),
-            (161., 12., 30.)
+            (161., 11., 35.)
         );
         assert_eq!(
             (visual[6].1.x, visual[6].1.y, visual[6].1.w),
-            (516., 12., 179.)
+            (660., 11., 35.)
         );
         assert_eq!(layout.hit((175., 25.)), Some(Hit::Back));
-        assert_eq!(layout.hit((585., 26.)), Some(Hit::Search));
+        assert_eq!(layout.hit((676., 26.)), Some(Hit::Search));
         for scale in [1, 2] {
             for dark in [false, true] {
                 let state = ViewState {
@@ -3536,26 +4551,30 @@ mod tests {
                     search: Some(""),
                     ..state
                 };
-                let focused = render(&layout, scale, &fonts, &do_focus, &mut cache).unwrap();
+                let active_layout = Layout::new(708, 413, ViewStyle::Grid, 0, 0.)
+                    .with_search_expanded(true);
+                let focused = render(&active_layout, scale, &fonts, &do_focus, &mut cache).unwrap();
                 let at = |im: &Pixmap, x, y| im.pixel(x * scale, y * scale).unwrap();
-                let before = at(&top, 600, 12);
-                let after = at(&focused, 600, 12);
+                let after = at(&focused, 677, 11);
                 if dark {
-                    assert_eq!(after, before);
+                    let idle_search = ViewState { search: None, ..do_focus };
+                    let unfocused = render(&active_layout, scale, &fonts, &idle_search, &mut cache).unwrap();
+                    assert_eq!(after, at(&unfocused, 677, 11));
                 } else {
                     assert!(after.blue() > after.red() + 80);
                 }
                 assert!(
-                    (230..245).any(|x| (22..36).any(|y| {
+                    (239..295).any(|x| (23..34).any(|y| {
                         let q = at(&top, x, y);
-                        q.blue() > q.red().saturating_add(55)
-                            && q.green() > q.red().saturating_add(40)
+                        let bg = at(&top, x, 18);
+                        if dark { q.red() > bg.red().saturating_add(70) }
+                        else { q.red().saturating_add(70) < bg.red() }
                     })),
-                    "local title badge missing at {scale}×"
+                    "text-only title missing at {scale}×"
                 );
                 assert!(
-                    (528..539).any(|x| (23..35).any(|y| at(&top, x, y) != at(&top, 541, y))),
-                    "13px search glyph missing at {scale}×"
+                    (669..685).any(|x| (23..35).any(|y| at(&top, x, y) != at(&top, 688, y))),
+                    "15px search glyph missing at {scale}×"
                 );
             }
         }
@@ -3657,9 +4676,9 @@ mod tests {
             let l = Layout::new(w, 413, ViewStyle::Gallery, 20, 23.);
             let original = l.controls();
             let extra = l.extra_mode_controls();
-            assert_eq!(extra.len(), if w >= 900 { 2 } else { 0 });
-            if w >= 900 {
-                assert!(original[2].1.x - (original[1].1.x + original[1].1.w) > 60.);
+            assert_eq!(extra.len(), 2);
+            {
+                assert!(original[2].1.x >= original[1].1.x + original[1].1.w);
                 assert!(extra[1].1.x + extra[1].1.w <= original[4].1.x);
                 for (hit, b) in extra {
                     assert_eq!(
@@ -3683,14 +4702,110 @@ mod tests {
     }
 
     #[test]
+    fn toolbar_modes_remain_ordered_and_more_reachable_at_all_widths() {
+        for w in [320, 380, 560, 640, 680, 708, 890, 900, 1000, 1440] {
+            let l = Layout::new(w, 413, ViewStyle::Grid, 20, 0.);
+            let c = l.controls();
+            let extra = l.extra_mode_controls();
+            assert_eq!((c[2].0,c[3].0),(Hit::Grid,Hit::List));
+            assert_eq!(extra.len(), if l.has_direct_modes() {2} else {0});
+            assert!(c[2].1.x >= c[1].1.x + c[1].1.w);
+            assert!(c[2].1.x + c[2].1.w <= c[3].1.x);
+            for (hit,r) in c.into_iter().chain(extra).chain(l.extra_action_controls()) {
+                if r.w > 0. {
+                    assert_eq!(l.hit(((r.x+r.w/2.) as f64,(r.y+r.h/2.) as f64)),Some(hit));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tabs_use_same_hit_and_paint_slots_without_covering_entries() {
+        let tabs = vec![(11,"Home".into(),false),(22,"Pictures".into(),true),(33,"Music".into(),false)];
+        for w in [320,708,1000] {
+            for style in [ViewStyle::Grid,ViewStyle::List,ViewStyle::Column,ViewStyle::Gallery] {
+                let original = Layout::new(w,413,style,60,0.);
+                let single = Layout::new(w,413,style,60,0.)
+                    .with_tabs(vec![(11,"Home".into(),true)]);
+                assert_eq!(original.body_y,single.body_y);
+                assert_eq!(original.max_scroll,single.max_scroll);
+                assert!(single.tab_slots().is_empty());
+                let l = Layout::new(w,413,style,60,0.).with_tabs(tabs.clone());
+                let slots = l.tab_slots();
+                assert!(slots.iter().any(|(i,_,_)|*i==1));
+                for (i,r,c) in slots {
+                    let p=((r.x+r.w-4.) as f64,(r.y+r.h/2.) as f64);
+                    assert_eq!(l.hit(p),Some(Hit::Tab(tabs[i].0)));
+                    assert!(!l.contains_contents(p));
+                    assert_eq!(l.hit(((c.x+c.w/2.) as f64,(c.y+c.h/2.) as f64)),Some(Hit::CloseTab(tabs[i].0)));
+                }
+                let b=l.new_tab_button().unwrap();
+                assert_eq!(l.hit(((b.x+b.w/2.) as f64,(b.y+b.h/2.) as f64)),Some(Hit::NewTab));
+                assert!(l.body_visible_top() >= HEADER_HEIGHT+28.);
+                if style == ViewStyle::List {
+                    assert_eq!(l.headers()[0].2.y,HEADER_HEIGHT+28.);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tabs_and_gallery_panel_rasterize_in_both_themes_and_device_scales() {
+        let Ok(fonts) = Fonts::load() else { return };
+        let entries = [EntryView { name: "Example.png", modified: "25.12.2026", size: "278 Б",
+            artwork: EntryArtwork::legacy("Example.png", false), thumbnail: None }];
+        let l = Layout::new(708,413,ViewStyle::Gallery,1,0.).with_current(Some(0))
+            .with_tabs(vec![(1,"Home".into(),false),(2,"Pictures".into(),true)]);
+        let info=l.gallery_info().unwrap();
+        for dark in [false,true] {
+            for scale in [1,2] {
+                let state = ViewState { dark, focused:true, window_active:true, maximized:false,
+                    hover:None, location:Sidebar::Home, title:"Pictures", entries:&entries,
+                    selected:Some(0), multi_selection:&[], inline_edit:None, back:false, forward:false,
+                    search:None, panel:None, preview_content:None, open_status:None, group_copy:None };
+                let image=render(&l,scale,&fonts,&state,&mut GlassCache::default()).unwrap();
+                assert_eq!((image.width(),image.height()),(708*scale,413*scale));
+                let sample=|x:f32,y:f32| {
+                    let i=((y*scale as f32) as usize*image.width() as usize+(x*scale as f32) as usize)*4;
+                    &image.data()[i..i+4]
+                };
+                let slots=l.tab_slots();
+                assert_ne!(sample(slots[0].1.x+25.,slots[0].1.y+3.),
+                           sample(slots[1].1.x+25.,slots[1].1.y+3.));
+                let expected=if dark {[0x29,0x2b,0x30,255]}else{[0xf0,0xf0,0xf1,255]};
+                assert_eq!(sample(info.x+info.w-7.,info.y+info.h-7.),&expected);
+            }
+        }
+    }
+
+    #[test]
+    fn gallery_metadata_does_not_steal_thumbnail_hits_or_scroll() {
+        for w in [708,1000] {
+            let l = Layout::new(w,413,ViewStyle::Gallery,60,0.);
+            let info=l.gallery_info().unwrap();
+            assert!(l.gallery_stage().x+l.gallery_stage().w <= info.x);
+            assert!(l.hit(((info.x+info.w/2.) as f64,(info.y+info.h/2.) as f64)).is_none());
+            assert!(!l.contains_contents(((info.x+info.w/2.) as f64,(info.y+info.h/2.) as f64)));
+            let end=Layout::new(w,413,ViewStyle::Gallery,60,l.reveal_entry_scroll(59));
+            let box_=end.entry(59);
+            assert_eq!(end.hit(((box_.x+box_.w/2.) as f64,(box_.y+box_.h/2.) as f64)),Some(Hit::Entry(59)));
+            assert!(end.visible_thumbnail_box(59).is_some());
+        }
+    }
+
+    #[test]
     fn v41_action_capsules_and_read_only_panel_hits_share_geometry() {
         let l = Layout::new(708, 413, ViewStyle::Grid, 10, 0.);
         for (x, hit) in [
-            (372., Hit::List),
-            (408., Hit::Grid),
-            (452., Hit::Preview),
-            (489., Hit::More),
-            (560., Hit::Search),
+            (358.5, Hit::Grid),
+            (393.5, Hit::List),
+            (428.5, Hit::Column),
+            (463.5, Hit::Gallery),
+            (512., Hit::ToolbarSort),
+            (561.25, Hit::Preview),
+            (597., Hit::ToolbarTags),
+            (632.75, Hit::More),
+            (676.5, Hit::Search),
         ] {
             assert_eq!(l.hit((x, 27.)), Some(hit));
         }
@@ -3699,7 +4814,7 @@ mod tests {
             (88., Hit::Details),
             (118., Hit::Search),
         ] {
-            assert_eq!(l.hit_overlay((420., y), true, false), Some(hit));
+            assert_eq!(l.hit_overlay((500., y), true, false), Some(hit));
         }
         assert_eq!(
             l.hit_overlay((200., 90.), true, false),
@@ -3710,6 +4825,255 @@ mod tests {
             l.hit_overlay((20., 190.), false, true),
             Some(Hit::ClosePanel)
         );
+    }
+
+    fn sample_sections()->Vec<GroupSection>{
+        vec![GroupSection{start:0,end:3,label:"Папки".into()},
+            GroupSection{start:3,end:9,label:"Текстовый документ".into()},
+            GroupSection{start:9,end:11,label:"Изображение".into()}]
+    }
+
+    #[test]
+    fn grouped_views_share_geometry_scroll_and_exclude_headers_from_hits(){
+        for w in [390,708,1000] {for style in [ViewStyle::Grid,ViewStyle::List,ViewStyle::Column,ViewStyle::Gallery]{
+            let make=|scroll|Layout::new(w,413,style,11,scroll).with_groups(GroupKey::Kind,sample_sections());
+            let flat=Layout::new(w,413,style,11,0.);
+            let top=make(0.);
+            assert!(!top.groups.is_empty());
+            assert!(top.max_scroll()>=flat.max_scroll());
+            // All entries have a reachable, actual clickable rect, with no
+            // inserted header occupying an index.
+            for i in 0..11{
+                let l=make(top.reveal_entry_scroll(i));
+                let r=l.entry(i);
+                let at=((r.x+r.w*0.5) as f64,(r.y+r.h*0.5) as f64);
+                assert_eq!(l.hit(at),Some(Hit::Entry(i)),"{w} {style:?} {i}");
+                assert!(l.grouped_entries_in_view().contains(&i));
+                let visible=l.grouped_entries_in_view();
+                assert!(visible.end<=11);
+            }
+            for g in &top.groups {
+                let r=top.group_header(g);
+                let at=((r.x+r.w*0.5) as f64,(r.y+r.h*0.5) as f64);
+                if r.x>=top.rail&&r.x+r.w<=w as f32&&r.y>=top.content_top()&&r.y+r.h<top.body_end {
+                    assert_eq!(top.hit(at),None,"header must not hit entry {style:?}");
+                    assert!(!top.contains_contents(at),"header must not be a mutation target");
+                }
+            }
+        }}
+        let l=Layout::new(708,413,ViewStyle::Grid,11,0.).with_groups(GroupKey::Kind,sample_sections());
+        assert!(l.columns()>=3);
+        assert_eq!(l.vertical_neighbor(1,true),4);
+        assert_eq!(l.vertical_neighbor(4,false),1);
+        assert_eq!(l.vertical_neighbor(8,true),9);
+        assert_eq!(l.vertical_neighbor(10,false),8);
+    }
+
+    #[test]
+    fn grouped_sections_reflow_with_tabs_and_scroll_without_fake_entries(){
+        let sections=sample_sections();
+        let tabs=vec![(1,"Home".into(),true),(2,"Other".into(),false)];
+        let a=Layout::new(708,413,ViewStyle::List,11,0.).with_groups(GroupKey::Kind,sections.clone());
+        let b=Layout::new(708,413,ViewStyle::List,11,0.).with_tabs(tabs.clone()).with_groups(GroupKey::Kind,sections.clone());
+        assert_eq!(b.entry(3).y-a.entry(3).y,28.);
+        let c=Layout::new(708,413,ViewStyle::List,11,b.max_scroll()).with_tabs(tabs).with_groups(GroupKey::Kind,sections);
+        assert_eq!(c.scroll,b.max_scroll());
+        assert_eq!(c.entry(10).y,b.entry(10).y-c.scroll);
+        let broken=Layout::new(708,413,ViewStyle::List,11,0.).with_groups(GroupKey::Name,
+            vec![GroupSection{start:1,end:11,label:"Invalid".into()}]);
+        assert!(broken.groups.is_empty());
+    }
+
+    #[test]
+    fn group_menu_compact_height_all_group_options_have_real_hits(){
+        for (w,h) in [(330,230),(708,413),(1000,670)] {
+            let l=Layout::new(w,h,ViewStyle::Grid,11,0.).with_toolbar_features(true,true);
+            let bounds=l.sort_menu_bounds();
+            assert!(bounds.y+bounds.h<=h as f32-7.);
+            let rows=l.sort_menu_rows();
+            assert_eq!(rows.len(),9);
+            for (hit,r) in &rows{
+                assert!(r.y>=bounds.y&&r.y+r.h<=bounds.y+bounds.h);
+                assert_eq!(l.hit_overlay(((r.x+r.w*0.5) as f64,(r.y+r.h*0.5) as f64),true,false),Some(*hit));
+            }
+        }
+    }
+
+    #[test]
+    fn search_motion_intermediate_geometry_stays_disjoint_and_clickable() {
+        for width in [320,560,708,768,889,890,1000,1440] {
+            let mut previous:Option<f32>=None;
+            for frame in 0..=64 {
+                let fraction=frame as f32/64.;
+                let layout=Layout::new(width,413,ViewStyle::Grid,20,0.).with_search_motion(fraction);
+                let c=layout.controls();
+                let search=c[6].1;
+                if let Some(old)=previous {assert!(search.w>=old);}
+                previous=Some(search.w);
+                let mut all:Vec<_>=c.into_iter().chain(layout.extra_mode_controls())
+                    .chain(layout.extra_action_controls()).filter(|(_,r)|r.w>0.).collect();
+                all.sort_by(|a,b|a.1.x.total_cmp(&b.1.x));
+                assert!(all.windows(2).all(|p|p[0].1.x+p[0].1.w<=p[1].1.x+0.02),
+                    "overlap {width} progress {fraction}");
+                for (hit,r) in all {
+                    assert_eq!(layout.hit(((r.x+r.w/2.) as f64,(r.y+r.h/2.) as f64)),Some(hit));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn search_motion_intermediate_frames_are_distinct_at_both_dprs_and_themes() {
+        let Ok(fonts)=Fonts::load() else{return};
+        for scale in [1,2] {for dark in [false,true] {
+            let state=ViewState {
+                dark,focused:true,window_active:true,maximized:false,hover:None,location:Sidebar::Home,
+                title:"Домой",entries:&[],selected:None,multi_selection:&[],inline_edit:None,
+                back:true,forward:false,search:Some("example"),panel:None,preview_content:None,
+                open_status:None,group_copy:None,
+            };
+            let mut cache=GlassCache::default();
+            let mut draw=|f| {
+                let layout=Layout::new(708,413,ViewStyle::Grid,0,0.).with_search_motion(f);
+                render(&layout,scale,&fonts,&state,&mut cache).unwrap()
+            };
+            let start=draw(0.);
+            let middle=draw(0.5);
+            let end=draw(1.);
+            assert_ne!(start.data(),middle.data());
+            assert_ne!(middle.data(),end.data());
+            assert_eq!(middle.data(),draw(0.5).data());
+        }}
+    }
+
+    #[test]
+    fn toolbar_wide_search_expands_with_shared_hit_geometry() {
+        for width in [708, 890, 1000, 1440] {
+            let idle = Layout::new(width, 500, ViewStyle::Grid, 20, 0.);
+            let expanded = Layout::new(width, 500, ViewStyle::Grid, 20, 0.)
+                .with_search_expanded(true);
+            assert_eq!(idle.controls()[6].1.w, 35.);
+            assert!(expanded.controls()[6].1.w >= 150.);
+            for layout in [idle, expanded] {
+                let c = layout.controls();
+                assert_eq!(c[0].1.w + c[1].1.w, 70.);
+                assert_eq!(c[2].1.w * 4., if width >= 890 {152.} else {140.});
+                assert!(c[2].1.x > c[1].1.x + c[1].1.w);
+                for (hit,r) in c.into_iter().chain(layout.extra_mode_controls()).chain(layout.extra_action_controls()) {
+                    if r.w > 0. {
+                        assert_eq!(layout.hit(((r.x+r.w/2.) as f64,(r.y+r.h/2.) as f64)),Some(hit));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sort_and_tag_controls_reflow_and_sort_rows_share_hit_geometry() {
+        for width in [320,560,708,890,1000,1440] {
+            for expanded in [false,true] {
+                let l=Layout::new(width,413,ViewStyle::Grid,20,0.)
+                    .with_search_expanded(expanded).with_toolbar_features(true,true);
+                let mut all:Vec<_>=l.controls().into_iter().chain(l.extra_mode_controls())
+                    .chain(l.extra_action_controls()).filter(|(_,r)|r.w>0.).collect();
+                all.sort_by(|a,b|a.1.x.total_cmp(&b.1.x));
+                assert!(all.windows(2).all(|p|p[0].1.x+p[0].1.w<=p[1].1.x+0.01));
+                for (hit,r) in all {
+                    assert_eq!(l.hit(((r.x+r.w/2.) as f64,(r.y+r.h/2.) as f64)),Some(hit));
+                }
+                for (hit,r) in l.sort_menu_rows() {
+                    assert_eq!(l.hit_overlay(((r.x+r.w/2.) as f64,(r.y+r.h/2.) as f64),true,false),Some(hit));
+                }
+                assert_eq!(l.hit_overlay((1.,1.),true,false),Some(Hit::ClosePanel));
+                if !l.direct_toolbar_actions() {
+                    assert!(l.menu_rows().iter().any(|(hit,_)|*hit==Hit::ToolbarSort));
+                    assert!(l.menu_rows().iter().any(|(hit,_)|*hit==Hit::ToolbarTags));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn toolbar_popup_glass_blurs_local_background_at_both_dprs() {
+        let Ok(fonts)=Fonts::load() else{return};
+        for scale in [1,2] {for dark in [false,true] {
+            let mut cache=crate::context_menu::ContextBackdrop::default();
+            let mut draw=|split| {
+                let mut p=Painter::new(320,230,scale,&fonts).unwrap();
+                p.fill(Box2::at(0.,0.,320.,230.),0.,[24,35,60]);
+                if split {p.fill(Box2::at(160.,0.,160.,230.),0.,[235,178,95]);}
+                paint_toolbar_menu_surface(&mut p,Box2::at(85.,45.,150.,132.),dark,scale,&mut cache);
+                p.finish()
+            };
+            let flat=draw(false);
+            let split=draw(true);
+            let at=|img:&Pixmap,x,y|img.pixel(x*scale,y*scale).unwrap().red();
+            assert_eq!(at(&flat,20,110),at(&split,20,110));
+            assert!(at(&split,160,110).abs_diff(at(&split,159,110))<20);
+            assert!(at(&split,160,110)>at(&flat,160,110)+10);
+            assert_eq!(split.data(),draw(true).data());
+        }}
+    }
+
+    #[test]
+    fn toolbar_overflow_menu_keeps_added_actions_inside_compact_window() {
+        for (w,h) in [(320,230),(560,230),(708,230),(640,320)] {
+            let l=Layout::new(w,h,ViewStyle::Grid,20,0.).with_search_expanded(true);
+            let menu=l.panel_bounds(false);
+            assert!(menu.y+menu.h <= h as f32-7.);
+            for (hit,row) in l.menu_rows() {
+                assert!(row.y+row.h <= menu.y+menu.h);
+                assert_eq!(l.hit_overlay(((row.x+row.w/2.) as f64,(row.y+row.h/2.) as f64),true,false),Some(hit));
+            }
+        }
+    }
+
+    #[test]
+    fn toolbar_scroll_material_has_continuous_reversible_shoulder() {
+        assert_eq!(toolbar_scroll_mix(0.), 0.);
+        assert_eq!(toolbar_scroll_mix(14.), 0.5);
+        assert_eq!(toolbar_scroll_mix(28.), 1.);
+        assert_eq!(toolbar_scroll_mix(180.), 1.);
+        assert!(toolbar_scroll_mix(1.) < 0.005);
+        let values: Vec<_> = (0..=28).map(|x| toolbar_scroll_mix(x as f32)).collect();
+        assert!(values.windows(2).all(|p| p[0] < p[1]));
+        assert!(values.windows(2).all(|p| p[1]-p[0] < 0.055));
+    }
+
+    #[test]
+    fn toolbar_material_blends_actual_pixels_without_switching_the_blur_cache() {
+        let Ok(fonts) = Fonts::load() else { return };
+        for scale in [1, 2] {
+            for dark in [false, true] {
+                let state = ViewState { dark, focused:true, window_active:true, maximized:false,
+                    hover:None, location:Sidebar::Home, title:"Fixture", entries:&[],
+                    selected:None, multi_selection:&[], inline_edit:None, back:false, forward:false,
+                    search:None, panel:None, preview_content:None, open_status:None, group_copy:None };
+                let mut cache = GlassCache::default();
+                let mut draw = |scroll| {
+                    let layout = Layout::new(708, 413, ViewStyle::Grid, 60, scroll);
+                    let mut p = Painter::new(708, 413, scale, &fonts).unwrap();
+                    seed_toolbar_backdrop(&mut p, &layout, scale, dark);
+                    // Fixed controlled pane content makes the mix observable
+                    // independently of the underlying scroll displacement.
+                    p.fill(Box2::at(250., 25., 300., 65.), 0., [40, 100, 245]);
+                    paint_glass(&mut p, &layout, scale, &state, &mut cache);
+                    (p.finish(), cache.key)
+                };
+                let (quiet, rest_key) = draw(0.);
+                let (half, half_key) = draw(14.);
+                let (full, full_key) = draw(28.);
+                assert_eq!(rest_key, None);
+                assert!(half_key.is_some());
+                assert_eq!(half_key, full_key);
+                let at = |img:&Pixmap| img.pixel(400*scale, 40*scale).unwrap();
+                let (a,b,c) = (at(&quiet), at(&half), at(&full));
+                assert_ne!(a,c);
+                for (lo,mid,hi) in [(a.red(),b.red(),c.red()),(a.green(),b.green(),c.green()),(a.blue(),b.blue(),c.blue())] {
+                    assert!((2*i32::from(mid)-i32::from(lo)-i32::from(hi)).abs() <= 1);
+                }
+            }
+        }
     }
 
     #[test]

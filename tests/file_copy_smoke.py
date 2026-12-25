@@ -35,6 +35,7 @@ def exercise(stage, theme, output):
     source = fixture / NAME
     source.write_bytes(payload)
     env["VEYRA_FILES_TRACE"] = "1"
+    env["VEYRA_WINDOW_MOTION_TRACE"] = "1"
 
     logfile = stage / "native.log"
     with logfile.open("w") as log:
@@ -43,6 +44,8 @@ def exercise(stage, theme, output):
         pointer = None
         try:
             wait_log(proc, logfile, "ready=708x413")
+            # Client readiness precedes the compositor first-map reveal.
+            wait_log(proc, logfile, "window motion settled kind=first-map")
             pointer = Pointer()
             pointer.focus_outer()
 

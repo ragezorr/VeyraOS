@@ -1,0 +1,4 @@
+#%PAM-1.0
+# Only native local screen unlock. Never accept an empty password.
+auth     required pam_unix.so
+account  required pam_unix.so

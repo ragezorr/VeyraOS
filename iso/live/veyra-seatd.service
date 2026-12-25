@@ -1,6 +1,8 @@
 [Unit]
+ConditionKernelCommandLine=!veyra.diagnostics=1
 Description=Veyra Live seat manager
-After=systemd-udev-trigger.service
+After=systemd-udev-trigger.service plymouth-quit.service
+Wants=plymouth-quit.service
 Before=veyra-live.service
 
 [Service]

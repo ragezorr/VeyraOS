@@ -123,7 +123,7 @@ def exercise(stage, theme, out):
             # another primary or create a distinct application identity.
             snap("super-n")
             primary=re.search(r"dock launch local.veyra.Files pid=(\d+)",log.read_text())[1]
-            ptr.click(90,300)
+            ptr.click(145,60)  # empty left title bar, not the new Favorites rows
             event(lambda:ptr.click(49,60),f"desktop child exit pid={primary}",slow=True)
             launches=log.read_text().count("dock launch local.veyra.Files pid=")
             ptr.click(455,636);time.sleep(.2)

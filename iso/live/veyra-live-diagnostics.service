@@ -1,0 +1,29 @@
+[Unit]
+Description=Veyra Live read-only hardware diagnostics
+ConditionKernelCommandLine=veyra.diagnostics=1
+After=systemd-user-sessions.service systemd-logind.service systemd-udev-settle.service NetworkManager.service
+Wants=systemd-udev-settle.service NetworkManager.service systemd-logind.service
+Conflicts=getty@tty1.service
+[Service]
+Type=simple
+User=veyra
+Group=veyra
+WorkingDirectory=/home/veyra
+PAMName=veyra-local
+Environment=HOME=/home/veyra
+Environment=XDG_SESSION_TYPE=tty
+Environment=XDG_SESSION_CLASS=user
+Environment=XDG_SEAT=seat0
+Environment=XDG_VTNR=1
+TTYPath=/dev/tty1
+StandardInput=tty-force
+StandardOutput=tty
+StandardError=tty
+TTYReset=yes
+TTYVHangup=yes
+ExecStart=/usr/local/bin/veyra-live-recovery
+Restart=on-failure
+RestartSec=2s
+NoNewPrivileges=true
+[Install]
+WantedBy=multi-user.target

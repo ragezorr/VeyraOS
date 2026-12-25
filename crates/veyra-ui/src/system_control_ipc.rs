@@ -4,11 +4,12 @@
 //! and checks generation/sequence/capability before any real mutation.
 pub const FD_ENV: &str = "VEYRA_SYSTEM_CONTROL_FD";
 use crate::network_ipc::*;
-pub const MAX_PACKET: usize = 16384;
+use crate::display_ipc::{DisplayRequest,DisplayState};
+pub const MAX_PACKET: usize = 32768;
 pub const MAX_DEVICES: usize = 16;
 const MAX_LABEL_BYTES: usize = 128;
-const REQUEST: [u8; 4] = [b'V', b'S', 3, 1];
-const SNAPSHOT: [u8; 4] = [b'V', b'S', 3, 2];
+const REQUEST: [u8; 4] = [b'V', b'S', 6, 1];
+const SNAPSHOT: [u8; 4] = [b'V', b'S', 6, 2];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct DeviceKey {
@@ -281,6 +282,7 @@ pub enum Command {
     SliderUpdate { lease: u64, value: u8 },
     SliderEnd { lease: u64, value: u8 },
     SliderCancel { lease: u64 },
+    Display(DisplayRequest),
 }
 #[derive(Debug, PartialEq, Eq)]
 pub struct Request {
@@ -351,6 +353,10 @@ impl Request {
             Command::SliderCancel { lease } => {
                 bytes.push(9);
                 bytes.extend_from_slice(&lease.to_le_bytes());
+            }
+            Command::Display(action) => {
+                bytes.push(10);
+                bytes.extend_from_slice(&action.encode());
             }
         }
         RequestPacket(bytes)
@@ -423,6 +429,10 @@ impl Request {
                 }
                 Command::SliderCancel { lease }
             }
+            10 if generation>0=>{
+                let remaining=r.bytes.len().checked_sub(r.at)?;
+                Command::Display(DisplayRequest::decode(r.take(remaining)?)?)
+            }
             _ => return None,
         };
         r.done().then_some(Self {
@@ -450,6 +460,7 @@ pub struct Snapshot {
     pub generation: u64,
     pub audio: AudioState,
     pub radio: RadioSnapshot,
+    pub display: DisplayState,
     pub slider: Option<SliderLease>,
     pub capabilities: Capabilities,
     pub pending: Option<Kind>,
@@ -463,6 +474,7 @@ impl Default for Snapshot {
             generation: 1,
             audio: Default::default(),
             radio: Default::default(),
+            display: Default::default(),
             slider: None,
             capabilities: Default::default(),
             pending: None,
@@ -518,6 +530,9 @@ impl Snapshot {
             b.extend_from_slice(&[lease.kind as u8, u8::from(lease.ending)]);
             Some(())
         })?;
+        let display=self.display.encode()?;
+        b.extend_from_slice(&u16::try_from(display.len()).ok()?.to_le_bytes());
+        b.extend_from_slice(&display);
         (b.len() <= MAX_PACKET).then_some(b)
     }
     pub fn decode(bytes: &[u8]) -> Option<Self> {
@@ -576,10 +591,13 @@ impl Snapshot {
                 ending,
             })
         })?;
+        let size=usize::from(r.u16()?);
+        let display=DisplayState::decode(r.take(size)?)?;
         r.done().then_some(Self {
             generation,
             audio,
             radio,
+            display,
             slider,
             capabilities: Capabilities(bits),
             pending,
@@ -600,7 +618,7 @@ fn write_radio_action(b: &mut Vec<u8>, action: RadioAction) {
     match action {
         RadioAction::Wifi(WifiAction::Power(v))
         | RadioAction::Bluetooth(BluetoothAction::Power(v)) => b.push(u8::from(v)),
-        RadioAction::Wifi(WifiAction::Join(key))
+        RadioAction::Wifi(WifiAction::Join(key) | WifiAction::RememberJoin(key))
         | RadioAction::Bluetooth(
             BluetoothAction::Pair(key)
             | BluetoothAction::Connect(key)
@@ -629,7 +647,8 @@ fn write_radio(b: &mut Vec<u8>, r: &RadioSnapshot) -> Option<()> {
         u8::from(w.capabilities.power)
             | u8::from(w.capabilities.scan) << 1
             | u8::from(w.capabilities.join) << 2
-            | u8::from(w.capabilities.disconnect) << 3,
+            | u8::from(w.capabilities.disconnect) << 3
+            | u8::from(w.capabilities.remember) << 4,
     );
     write_optional(b, w.networks.as_ref(), |b, rows| {
         if rows.len() > MAX_NETWORKS {
@@ -897,6 +916,7 @@ impl<'a> Reader<'a> {
             RadioKind::WifiPower => RadioAction::Wifi(WifiAction::Power(self.boolean()?)),
             RadioKind::WifiScan => RadioAction::Wifi(WifiAction::Scan),
             RadioKind::WifiJoin => RadioAction::Wifi(WifiAction::Join(self.net_key()?)),
+            RadioKind::WifiRememberJoin => RadioAction::Wifi(WifiAction::RememberJoin(self.net_key()?)),
             RadioKind::WifiDisconnect => RadioAction::Wifi(WifiAction::Disconnect),
             RadioKind::BluetoothPower => {
                 RadioAction::Bluetooth(BluetoothAction::Power(self.boolean()?))
@@ -1023,7 +1043,7 @@ impl<'a> Reader<'a> {
         let state = self.radio_state()?;
         let current = self.optional(Self::net_key)?;
         let caps = self.u8()?;
-        if caps & !15 != 0 {
+        if caps & !31 != 0 {
             return None;
         }
         let networks = self.optional(Self::wifi_list)?;
@@ -1037,6 +1057,7 @@ impl<'a> Reader<'a> {
                 scan: caps & 2 != 0,
                 join: caps & 4 != 0,
                 disconnect: caps & 8 != 0,
+                remember: caps & 16 != 0,
             },
         };
         let enabled = self.optional(Self::boolean)?;
@@ -1200,6 +1221,13 @@ mod tests {
         assert!(!format!("{request:?}").contains("private-pass"));
         assert!(Snapshot::decode(&packet).is_none());
         assert!(Request::decode(&packet[..packet.len() - 1]).is_none());
+        let persistent=Request{sequence:9,generation:7,command:Command::Radio(RadioRequest{
+            action:RadioAction::Wifi(WifiAction::RememberJoin(NetworkKey(44))),confirmed:true,
+            secret:Secret::new(b"private-pass"),
+        })};
+        let packet=persistent.encode();
+        assert_eq!(Request::decode(&packet).as_ref(),Some(&persistent));
+        assert!(!format!("{persistent:?}").contains("private-pass"));
         let malformed = Request {
             sequence: 3,
             generation: 0,
@@ -1248,6 +1276,7 @@ mod tests {
                 scan: true,
                 join: true,
                 disconnect: true,
+                remember: true,
             },
         };
         snap.radio.bluetooth = BluetoothSnapshot {
@@ -1318,6 +1347,24 @@ mod tests {
     }
 
     #[test]
+    fn display_commands_roundtrip_and_protocol_rejects_stale_shapes(){
+        use crate::display_ipc::{DisplayConfig,DisplayRequest,DisplayLayout,DisplayPlacement,MAX_HEADS};
+        let config=DisplayConfig{output:1,mode:2,scale_percent:125};
+        let mut placements=[None;MAX_HEADS];
+        placements[0]=Some(DisplayPlacement{config,x:0,y:0});
+        let layout=DisplayLayout{primary:1,extended:false,placements};
+        for action in [DisplayRequest::Apply{topology:7,config},DisplayRequest::Keep{token:8},DisplayRequest::Revert{token:9},DisplayRequest::ApplyLayout{topology:7,layout}]{
+            let request=Request{sequence:10,generation:4,command:Command::Display(action)};
+            let bytes=request.encode();
+            assert_eq!(Request::decode(&bytes),Some(request));
+            let mut old=bytes.to_vec();old[2]=5;assert!(Request::decode(&old).is_none());
+            assert!(Request::decode(&bytes[..bytes.len()-1]).is_none());
+        }
+        let stale=Request{sequence:1,generation:0,command:Command::Display(DisplayRequest::Apply{topology:7,config})};
+        assert!(Request::decode(&stale.encode()).is_none());
+    }
+
+    #[test]
     fn snapshot_roundtrip_and_names_are_bounded() {
         let key = DeviceKey { id: 3, serial: 33 };
         let snap = Snapshot {
@@ -1331,6 +1378,7 @@ mod tests {
                 status: AckStatus::Confirmed,
             }),
             radio: Default::default(),
+            display: Default::default(),
             slider: None,
             audio: AudioState {
                 output: Some(Endpoint {

@@ -1,7 +1,21 @@
-//! Shared desktop status menu surface: light Wi-Fi glass and dark battery glass.
+//! Shared desktop topbar menu optics. Control Center and context menus deliberately do not use this dark coat.
 use crate::svg_rect;
 use tiny_skia::{Color, FillRule, Paint, Stroke, Transform};
 use veyra_ui::{Ink, Pixmap, rgb};
+
+// The released dark Golden Gate screenshots show graphite surfaces that
+// attenuate a bright background, not the former V41 transparent brown
+// app-menu lift. This is our measured adaptive tint, not Apple constants.
+pub(super) const DARK_MENU_COAT: u32=0x12161c;
+pub(super) const DARK_MENU_OPACITY:u8=230;
+pub(super) const DARK_MENU_PRIMARY:u32=0xf4f5f7;
+pub(super) const DARK_MENU_SECONDARY:u32=0xa3aab4;
+pub(super) const DARK_MENU_DISABLED:u32=0x787e88;
+pub(super) const DARK_MENU_RULE:u32=0xc6ced8;
+pub(super) const DARK_MENU_RULE_ALPHA:u8=32;
+pub(super) const DARK_MENU_EDGE:u32=0xb7c0cd;
+pub(super) const DARK_MENU_EDGE_ALPHA:u8=31;
+
 
 pub const fn status_popup_radius(dark: bool) -> f32 {
     if dark { 16. } else { 15. }
@@ -19,7 +33,7 @@ pub const fn status_popup_backdrop(dark: bool) -> (f32, f32, f32) {
 /// Primary and secondary text on the shared status menu material.
 pub(super) fn status_popup_text_inks(dark: bool) -> (Ink, Ink) {
     if dark {
-        (rgb(0xf8f9fd), rgb(0xd0d4de))
+        (rgb(DARK_MENU_PRIMARY), rgb(DARK_MENU_SECONDARY))
     } else {
         // Preserve the denser secondary ink from light Wi-Fi for legibility.
         (rgb(0x202227), rgb(0x374454))
@@ -47,7 +61,7 @@ fn paint_dark(pix: &mut Pixmap, pos: f32, w: f32, h: f32, scale: u32) -> Option<
     {
         let pitch = pix.width() as usize;
         let radius = status_popup_radius(true);
-        let (wide_sigma, wide_alpha, tight_alpha) = (8.5, 0.29, 0.19);
+        let (wide_sigma, wide_alpha, tight_alpha) = (8.5, 0.19, 0.10);
         let dist = |x: f32, y: f32, offset: f32| {
             let x = (x - pos - w / 2.).abs() - (w / 2. - radius);
             let y = (y - pos - h / 2. - offset).abs() - (h / 2. - radius);
@@ -68,7 +82,8 @@ fn paint_dark(pix: &mut Pixmap, pos: f32, w: f32, h: f32, scale: u32) -> Option<
             pixel.copy_from_slice(&[0, 0, 0, alpha]);
         }
         let mut fill = Paint::default();
-        fill.set_color(Color::from_rgba8(31, 34, 41, 176));
+        let [r,g,b]=rgb(DARK_MENU_COAT);
+        fill.set_color(Color::from_rgba8(r,g,b,DARK_MENU_OPACITY));
         pix.fill_path(
             &svg_rect(pos, pos, w, h, radius)?,
             &fill,
@@ -77,7 +92,8 @@ fn paint_dark(pix: &mut Pixmap, pos: f32, w: f32, h: f32, scale: u32) -> Option<
             None,
         );
         let mut rim = Paint::default();
-        rim.set_color(Color::from_rgba8(224, 234, 249, 43));
+        let [r,g,b]=rgb(DARK_MENU_EDGE);
+        rim.set_color(Color::from_rgba8(r,g,b,DARK_MENU_EDGE_ALPHA));
         pix.stroke_path(
             &svg_rect(pos + 0.5, pos + 0.5, w - 1., h - 1., radius - 0.5)?,
             &rim,
@@ -134,4 +150,29 @@ fn paint_light(pix: &mut Pixmap, pos: f32, w: f32, h: f32, scale: u32) -> Option
     }
 
     Some(())
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn graphite_tint_darkens_bright_scene_and_keeps_bounded_transmission(){
+        for scale in [1,2]{
+            let mut surface=Pixmap::new(160*scale,110*scale).unwrap();
+            paint_status_popup_surface(&mut surface,24.,110.,60.,scale,true).unwrap();
+            let rgba=surface.pixel(75*scale,50*scale).unwrap();
+            assert_eq!(rgba.alpha(),DARK_MENU_OPACITY);
+            let mut values=Vec::new();
+            for bg in [[10,12,18],[140,120,90],[248,250,255]]{
+                let mut target=Pixmap::new(surface.width(),surface.height()).unwrap();
+                target.fill(Color::from_rgba8(bg[0],bg[1],bg[2],255));
+                target.draw_pixmap(0,0,surface.as_ref(),&tiny_skia::PixmapPaint::default(),Transform::identity(),None);
+                let pixel=target.pixel(75*scale,50*scale).unwrap();
+                assert!(pixel.red()<43&&pixel.green()<47&&pixel.blue()<52,"overexposed tint {pixel:?}");
+                assert!(pixel.alpha()==255);
+                values.push(pixel.red());
+            }
+            assert!(values[2]>values[0]+15,"material flattened into an opaque fill");
+        }
+    }
 }

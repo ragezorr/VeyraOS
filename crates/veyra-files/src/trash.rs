@@ -1,9 +1,12 @@
-//! Single regular files on the HOME mount. This never deletes payloads or
-//! cleans strangers' entries. The on-disk pair follows the FreeDesktop Trash
-//! format with extra, Veyra-specific provenance fields for safe restoration.
+//! Owned regular files and verified directory trees on the HOME mount.
+//! The on-disk pair follows the FreeDesktop Trash format with Veyra
+//! provenance. Permanent deletion accepts only an explicitly confirmed
+//! snapshot; unknown records and incomplete trees are not purged.
 use super::*;
 use std::os::unix::fs::PermissionsExt;
 use std::{ffi::CStr, fs, os::unix::ffi::OsStringExt};
+#[path = "trash_tree.rs"]
+mod tree;
 
 const LIMIT: usize = 32 * 1024;
 const LIST_BUDGET: usize = 4096;
@@ -26,6 +29,7 @@ pub struct TrashEntry {
     info: FileStamp,
     listed_payload: FileStamp,
     store: Birth,
+    tree: Option<tree::Summary>,
 }
 
 impl TrashEntry {
@@ -36,7 +40,10 @@ impl TrashEntry {
         self.path.file_name().expect("validated original path")
     }
     pub fn size(&self) -> u64 {
-        self.listed_payload.len
+        self.tree.as_ref().map_or(self.listed_payload.len, |tree| tree.bytes)
+    }
+    pub fn is_folder(&self) -> bool {
+        self.tree.is_some()
     }
     pub fn modified(&self) -> (i64, i64) {
         (self.listed_payload.mtime, self.listed_payload.mtime_ns)
@@ -49,6 +56,33 @@ struct Store {
     files: File,
     info: File,
     mount: u64,
+}
+
+impl Store {
+    // A directory flock protects our private Trash across Files windows,
+    // without creating a marker file or waiting in the operation thread.
+    fn lock(&self, exclusive: bool) -> Result<(), Outcome> {
+        let operation = if exclusive { libc::LOCK_EX } else { libc::LOCK_SH };
+        if unsafe { libc::flock(self.base.as_raw_fd(), operation | libc::LOCK_NB) } == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::EWOULDBLOCK) {
+            Err(Outcome::Busy)
+        } else { Err(os(error)) }
+    }
+
+    fn identities(&self) -> Result<[Birth; 3], Outcome> {
+        Ok([Birth::read(&self.base)?, Birth::read(&self.files)?, Birth::read(&self.info)?])
+    }
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        // Explicit unlock as well as close: a concurrent fork may briefly
+        // inherit the descriptor before exec closes its CLOEXEC copy.
+        unsafe { libc::flock(self.base.as_raw_fd(), libc::LOCK_UN); }
+    }
 }
 
 fn os(error: io::Error) -> Outcome {
@@ -328,6 +362,22 @@ fn store(
     }))
 }
 
+fn revalidate_store(
+    home_path: &Path,
+    data: &Path,
+    home_fd: &File,
+    mount_id: u64,
+    expected: [Birth; 3],
+) -> Result<(), Outcome> {
+    let visible = store(home_path, data, home_fd, mount_id, false)?
+        .ok_or(Outcome::DirectoryChanged)?;
+    if visible.identities()? == expected {
+        Ok(())
+    } else {
+        Err(Outcome::DirectoryChanged)
+    }
+}
+
 fn path_of(directory: &Directory) -> PathBuf {
     directory
         .parts
@@ -478,11 +528,17 @@ fn move_inner(
     after_info_sync: impl FnOnce(),
     after_move_sync: impl FnOnce(),
 ) -> Result<(), Outcome> {
-    if !source.can_copy_file() || source.parent != from.identity {
+    if !(source.can_copy_file() || source.can_copy_folder())
+        || source.name.as_bytes().starts_with(b".veyra-")
+        || source.parent != from.identity {
         return Err(Outcome::Refused);
     }
     let parent_path = path_of(from);
-    if parent_path.starts_with(data.join("Trash")) {
+    let path = parent_path.join(&source.name);
+    let trash_path = data.join("Trash");
+    let folder = source.can_copy_folder();
+    // Never move the backing store (or an ancestor which contains it).
+    if path.starts_with(&trash_path) || trash_path.starts_with(&path) {
         return Err(Outcome::Refused);
     }
     relative(home_path, &from.root)?;
@@ -493,18 +549,21 @@ fn move_inner(
         return Err(Outcome::DirectoryChanged);
     }
     let old = component(&source.name)?;
-    let payload = copy_source_at(&parent, &old, source)?;
-    same_mount(&payload, mount_id)?;
-    if !owned_regular(&file_meta(&payload)?) {
-        return Err(Outcome::Refused);
-    }
+    let payload = trash_source_at(&parent, &old, source, mount_id)?;
+    let tree = if folder {
+        let mut budget = tree::MAX_NODES;
+        Some(tree::Capture::collect(&payload, mount_id, &mut budget)?.summary())
+    } else { None };
     let parent_birth = Birth::read(&parent)?;
     let payload_birth = Birth::read(&payload)?;
-    let path = parent_path.join(&source.name);
     strict_absolute(&path)?;
     let date = now_local()?;
+    let version = if folder { "2" } else { "1" };
+    // Version 1 remains the old regular-file format; version 2 explicitly
+    // identifies a directory, never infer it from a substituted payload.
+    let kind = if folder { "X-Veyra-Kind=directory\n" } else { "" };
     let record = format!(
-        "[Trash Info]\nPath={}\nDeletionDate={date}\nX-Veyra-Version=1\nX-Veyra-Parent={}\nX-Veyra-Payload={}\n",
+        "[Trash Info]\nPath={}\nDeletionDate={date}\nX-Veyra-Version={version}\n{kind}X-Veyra-Parent={}\nX-Veyra-Payload={}\n",
         encode(&path),
         parent_birth.encode(),
         payload_birth.encode()
@@ -513,6 +572,8 @@ fn move_inner(
         return Err(Outcome::Refused);
     }
     let store = store(home_path, data, &home, mount_id, true)?.ok_or(Outcome::Failed)?;
+    store.lock(true)?;
+    let store_identity = store.identities()?;
     let (key, info_name, mut metadata) = reserve(&store)?;
     let cleanup_reservation = |metadata: &File| {
         if let Ok(stamp) = file_meta(metadata).and_then(|m| FileStamp::regular_or_folder(&m)) {
@@ -535,15 +596,19 @@ fn move_inner(
         metadata.sync_all().map_err(os)?;
         store.info.sync_all().map_err(os)?;
         after_info_sync();
+        revalidate_store(home_path, data, &home, mount_id, store_identity)?;
         let current = walk_parent(&home, &parts, mount_id)?;
         if Birth::read(&current)? != parent_birth {
             return Err(Outcome::DirectoryChanged);
         }
-        let current_payload = copy_source_at(&parent, &old, source)?;
-        same_mount(&current_payload, mount_id)?;
-        if !owned_regular(&file_meta(&current_payload)?) {
-            return Err(Outcome::Refused);
+        let current_payload = trash_source_at(&current, &old, source, mount_id)?;
+        if let Some(snapshot) = &tree {
+            let mut budget = tree::MAX_NODES;
+            if &tree::Capture::collect(&current_payload, mount_id, &mut budget)?.summary() != snapshot {
+                return Err(Outcome::SourceChanged);
+            }
         }
+        revalidate_store(home_path, data, &home, mount_id, store_identity)?;
         Ok(())
     })();
     if let Err(error) = prepared {
@@ -563,10 +628,14 @@ fn move_inner(
     }
     sync_rename(&parent, &store.files)?;
     after_move_sync();
-    let published = open_child(&store.files, &key, libc::O_PATH)
-        .and_then(|fd| fd.metadata())
+    revalidate_store(home_path, data, &home, mount_id, store_identity)
         .map_err(|_| Outcome::NeedsVerification)?;
-    if !published.is_file() || Identity::of(&published) != payload_birth.0 {
+    let published = open_child(&store.files, &key, libc::O_PATH)
+        .map_err(|_| Outcome::NeedsVerification)?;
+    let published_meta = file_meta(&published).map_err(|_| Outcome::NeedsVerification)?;
+    if published_meta.is_dir() != folder || (!folder && !owned_regular(&published_meta))
+        || Birth::read(&published).map_err(|_| Outcome::NeedsVerification)? != payload_birth
+        || same_mount(&published, mount_id).is_err() {
         return Err(Outcome::NeedsVerification);
     }
     Ok(())
@@ -574,6 +643,27 @@ fn move_inner(
 
 fn owned_regular(meta: &Metadata) -> bool {
     meta.is_file() && meta.uid() == uid() && meta.nlink() == 1
+}
+
+fn trash_source_at(parent: &File, key: &CString, source: &Source, mount_id: u64) -> Result<File,Outcome> {
+    if !source.can_copy_folder() {
+        let payload = copy_source_at(parent, key, source)?;
+        same_mount(&payload, mount_id)?;
+        if !owned_regular(&file_meta(&payload)?) {
+            return Err(Outcome::Refused);
+        }
+        return Ok(payload);
+    }
+    let fd = open_child(parent, key, libc::O_PATH | libc::O_DIRECTORY).map_err(|error| {
+        if error.raw_os_error() == Some(libc::ENOENT) { Outcome::SourceChanged }
+        else { os(error) }
+    })?;
+    same_mount(&fd, mount_id)?;
+    trusted_dir(&fd, false)?;
+    if FileStamp::regular_or_folder(&file_meta(&fd)?)? != source.stamp {
+        return Err(Outcome::SourceChanged);
+    }
+    Ok(fd)
 }
 
 fn field<'a>(record: &'a str, key: &str) -> Option<&'a str> {
@@ -584,6 +674,11 @@ fn field<'a>(record: &'a str, key: &str) -> Option<&'a str> {
 }
 
 fn verified_entry(root: &Path, store: &Store, id: OsString) -> Result<TrashEntry, Outcome> {
+    let mut budget = tree::MAX_NODES;
+    verified_entry_bounded(root, store, id, &mut budget)
+}
+
+fn verified_entry_bounded(root: &Path, store: &Store, id: OsString, budget: &mut usize) -> Result<TrashEntry, Outcome> {
     let info_key = info_name(&id)?;
     let check = open_child(&store.info, &info_key, libc::O_PATH).map_err(os)?;
     let meta = file_meta(&check)?;
@@ -600,12 +695,16 @@ fn verified_entry(root: &Path, store: &Store, id: OsString) -> Result<TrashEntry
         .map_err(os)?;
     if record.len() > LIMIT
         || record.lines().next() != Some("[Trash Info]")
-        || field(&record, "X-Veyra-Version=") != Some("1")
         || field(&record, "DeletionDate=").is_none()
         || FileStamp::regular_or_folder(&file_meta(&check)?)? != info
     {
         return Err(Outcome::Refused);
     }
+    let folder = match (field(&record, "X-Veyra-Version="), field(&record, "X-Veyra-Kind=")) {
+        (Some("1"), None) => false,
+        (Some("2"), Some("directory")) => true,
+        _ => return Err(Outcome::Refused),
+    };
     let path = field(&record, "Path=")
         .and_then(decode)
         .ok_or(Outcome::Refused)?;
@@ -615,13 +714,24 @@ fn verified_entry(root: &Path, store: &Store, id: OsString) -> Result<TrashEntry
     let payload = field(&record, "X-Veyra-Payload=")
         .and_then(Birth::decode)
         .ok_or(Outcome::Refused)?;
-    if relative(root, &path)?.is_empty() || path.starts_with(&store.path) {
+    if relative(root, &path)?.is_empty() || path.starts_with(&store.path) || store.path.starts_with(&path) {
         return Err(Outcome::Refused);
     }
     let fd = open_child(&store.files, &component(&id)?, libc::O_PATH).map_err(os)?;
     same_mount(&fd, store.mount)?;
     let ms = file_meta(&fd)?;
-    if !owned_regular(&ms) || Birth::read(&fd)? != payload {
+    if ms.is_dir() != folder || Birth::read(&fd)? != payload {
+        return Err(Outcome::SourceChanged);
+    }
+    let tree = if folder {
+        Some(tree::Capture::collect(&fd, store.mount, budget)?.summary())
+    } else {
+        if !owned_regular(&ms) { return Err(Outcome::SourceChanged); }
+        None
+    };
+    // Verify both record and root stamp after a potentially long walk.
+    if FileStamp::regular_or_folder(&file_meta(&check)?)? != info
+        || FileStamp::regular_or_folder(&file_meta(&fd)?)? != FileStamp::regular_or_folder(&ms)? {
         return Err(Outcome::SourceChanged);
     }
     Ok(TrashEntry {
@@ -632,6 +742,7 @@ fn verified_entry(root: &Path, store: &Store, id: OsString) -> Result<TrashEntry
         info,
         listed_payload: FileStamp::regular_or_folder(&ms)?,
         store: Birth::read(&store.base)?,
+        tree,
     })
 }
 
@@ -647,7 +758,9 @@ fn list_at(root: &Path, home_path: &Path, data: &Path) -> Result<TrashListing, O
     let Some(store) = store(home_path, data, &home, mount_id, false)? else {
         return Ok(TrashListing::default());
     };
+    store.lock(false)?;
     let mut result = TrashListing::default();
+    let mut tree_budget = tree::LIST_TREE_BUDGET;
     // Use the pinned descriptors so a path substitution cannot change the
     // directory scanned. Count unavailable payloads and metadata-only items.
     for (index, entry) in fs::read_dir(format!("/proc/self/fd/{}", store.files.as_raw_fd()))
@@ -659,7 +772,7 @@ fn list_at(root: &Path, home_path: &Path, data: &Path) -> Result<TrashListing, O
             break;
         }
         let entry = entry.map_err(os)?;
-        match verified_entry(root, &store, entry.file_name()) {
+        match verified_entry_bounded(root, &store, entry.file_name(), &mut tree_budget) {
             Ok(entry) => result.entries.push(entry),
             Err(_) => result.unavailable += 1,
         }
@@ -718,6 +831,8 @@ fn restore_inner(
     relative(home_path, root)?;
     let (home, mount_id) = home(home_path)?;
     let store = store(home_path, data, &home, mount_id, false)?.ok_or(Outcome::DirectoryChanged)?;
+    store.lock(true)?;
+    let store_identity = store.identities()?;
     let actual = verified_entry(root, &store, entry.id.clone())?;
     if &actual != entry {
         return Err(Outcome::SourceChanged);
@@ -739,13 +854,20 @@ fn restore_inner(
     if Birth::read(&current)? != entry.parent {
         return Err(Outcome::DirectoryChanged);
     }
+    revalidate_store(home_path, data, &home, mount_id, store_identity)?;
     rename_no_replace_between(&store.files, &key, &parent, &original)?;
     sync_rename(&store.files, &parent)?;
     after_restore_sync();
+    revalidate_store(home_path, data, &home, mount_id, store_identity)
+        .map_err(|_| Outcome::NeedsVerification)?;
     let restored = (|| {
+        if Birth::read(&walk_parent(&home, &parts, store.mount)?)? != entry.parent {
+            return Err(Outcome::DirectoryChanged);
+        }
         let pin = open_child(&parent, &original, libc::O_PATH).map_err(os)?;
         let metadata = file_meta(&pin)?;
-        if !metadata.is_file() || Birth::read(&pin)? != entry.payload {
+        if metadata.is_dir() != entry.is_folder() || (!entry.is_folder() && !owned_regular(&metadata))
+            || Birth::read(&pin)? != entry.payload || same_mount(&pin, store.mount).is_err() {
             return Err(Outcome::SourceChanged);
         }
         let directory = Directory::observed(root.to_owned(), local_parts, &file_meta(&parent)?)?;
@@ -762,6 +884,87 @@ fn restore_inner(
     remove_info(&store.info, &info_name(&entry.id)?, entry.info)
         .map_err(|_| Outcome::NeedsVerification)?;
     Ok(restored)
+}
+
+/// A subset may already have been removed if a later payload fails. The
+/// caller must re-list; never silently claim an uncertain payload was deleted.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EmptyTrashReport {
+    pub requested: usize,
+    pub removed: usize,
+    pub failure: Option<Outcome>,
+}
+
+pub(super) fn empty(root: &Path, confirmed: &[TrashEntry]) -> EmptyTrashReport {
+    match home_path() {
+        Ok(home) => empty_at(root, &home, &data_home(&home), confirmed),
+        Err(error) => EmptyTrashReport {requested:confirmed.len(), removed:0, failure:Some(error)},
+    }
+}
+
+fn empty_at(root: &Path, home_path: &Path, data: &Path, confirmed: &[TrashEntry]) -> EmptyTrashReport {
+    empty_inner(root, home_path, data, confirmed, || {})
+}
+
+fn empty_inner(
+    root: &Path,
+    home_path: &Path,
+    data: &Path,
+    confirmed: &[TrashEntry],
+    before_unlink: impl FnOnce(),
+) -> EmptyTrashReport {
+    let mut removed = 0;
+    let result = (|| -> Result<(), Outcome> {
+        if confirmed.is_empty() { return Ok(()); }
+        if confirmed.len() > LIST_BUDGET { return Err(Outcome::Refused); }
+        relative(home_path, root)?;
+        let (home, mount_id) = home(home_path)?;
+        walk_parent(&home, &relative(home_path, root)?, mount_id)?;
+        let opened = store(home_path, data, &home, mount_id, false)?.ok_or(Outcome::DirectoryChanged)?;
+        opened.lock(true)?;
+        let identities = opened.identities()?;
+        let verify_store = || -> Result<(), Outcome> {
+            revalidate_store(home_path, data, &home, mount_id, identities)
+        };
+        let mut seen = HashSet::new();
+        let mut budget = tree::LIST_TREE_BUDGET;
+        // The button confirmation must describe a concrete list snapshot,
+        // not enumerate newly added or modified entries at deletion time.
+        // Verify every selected record before modifying *anything*.
+        for entry in confirmed {
+            if !seen.insert(entry.key()) { return Err(Outcome::Refused); }
+            if verified_entry_bounded(root, &opened, entry.id.clone(), &mut budget)? != *entry {
+                return Err(Outcome::SourceChanged);
+            }
+        }
+        before_unlink();
+        budget = tree::LIST_TREE_BUDGET;
+        for entry in confirmed {
+            verify_store()?;
+            let key = component(&entry.id)?;
+            if verified_entry_bounded(root, &opened, entry.id.clone(), &mut budget)? != *entry {
+                return Err(Outcome::SourceChanged);
+            }
+            let pin = open_child(&opened.files, &key, libc::O_PATH).map_err(os)?;
+            // Collect the actual confirmed tree for safe ordered unlinks.
+            let mut item_budget = tree::MAX_NODES;
+            let capture = tree::Capture::collect(&pin, opened.mount, &mut item_budget)?;
+            if entry.is_folder() && entry.tree.as_ref() != Some(&capture.summary())
+                || FileStamp::regular_or_folder(&file_meta(&pin)?)? != entry.listed_payload
+                || Birth::read(&pin)? != entry.payload {
+                return Err(Outcome::SourceChanged);
+            }
+            // If a partial purge fails, leave the Trash record paired with
+            // the remaining root so that it can be listed/restored.
+            capture.purge(&opened.files, &key, opened.mount, &verify_store)?;
+            verify_store().map_err(|_| Outcome::NeedsVerification)?;
+            remove_info(&opened.info, &info_name(&entry.id)?, entry.info)
+                .map_err(|_| Outcome::NeedsVerification)?;
+            removed += 1;
+        }
+        Ok(())
+    })();
+    EmptyTrashReport { requested: confirmed.len(), removed, failure: result.err() }
 }
 
 #[cfg(test)]
@@ -861,6 +1064,208 @@ mod tests {
         let after = fixture.list();
         assert!(after.entries.is_empty());
         assert_eq!(after.unavailable, 0);
+    }
+
+    #[test]
+    fn folder_roundtrip_keeps_nested_raw_names_inodes_and_bytes() {
+        let fixture = Fixture::new();
+        let name = OsStr::from_bytes(b"folder-%+\n-\xff");
+        let path = fixture.root.join(name);
+        let nested = path.join(OsStr::from_bytes(b".hidden-\xff"));
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("язык.txt"), b"nested data").unwrap();
+        fs::write(path.join("empty"), b"").unwrap();
+        let inode = fs::metadata(&path).unwrap().ino();
+        let child_inode = fs::metadata(nested.join("язык.txt")).unwrap().ino();
+        let (dir, source) = fixture.source(&fixture.root, name);
+        fixture.trash(&dir, &source).unwrap();
+        assert!(!path.exists());
+        let entry = fixture.item();
+        assert!(entry.is_folder());
+        assert_eq!(entry.name(), name);
+        assert_eq!(entry.size(), 11);
+        let moved = fixture.store_path().join("files").join(entry.key());
+        assert_eq!(fs::metadata(&moved).unwrap().ino(), inode);
+        assert_eq!(
+            fs::metadata(moved.join(OsStr::from_bytes(b".hidden-\xff")).join("язык.txt"))
+                .unwrap().ino(), child_inode
+        );
+        let info = fs::read_to_string(
+            fixture.store_path().join("info").join(format!("{}.trashinfo", entry.key().to_str().unwrap())),
+        ).unwrap();
+        assert_eq!(field(&info, "X-Veyra-Version="), Some("2"));
+        assert_eq!(field(&info, "X-Veyra-Kind="), Some("directory"));
+        // A same-name folder conflict never merges or overwrites either tree.
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("existing"), b"not touched").unwrap();
+        assert_eq!(fixture.restore(&entry).unwrap_err(), Outcome::AlreadyExists);
+        assert_eq!(fs::read(path.join("existing")).unwrap(), b"not touched");
+        fs::remove_file(path.join("existing")).unwrap();
+        fs::remove_dir(&path).unwrap();
+        let (destination, changed) = fixture.restore(&entry).unwrap();
+        assert_eq!(destination, dir);
+        assert!(changed.source.unwrap().can_copy_folder());
+        assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
+        assert_eq!(fs::metadata(nested.join("язык.txt")).unwrap().ino(), child_inode);
+        assert_eq!(fs::read(nested.join("язык.txt")).unwrap(), b"nested data");
+        assert!(fixture.list().entries.is_empty());
+        assert_eq!(fixture.list().unavailable, 0);
+    }
+
+    #[test]
+    fn unsupported_nested_objects_and_live_journals_never_enter_trash() {
+        let fixture = Fixture::new();
+        let folder = fixture.root.join("folder");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("ordinary"), b"preserve").unwrap();
+        fs::write(fixture.root.join("outside"), b"outside").unwrap();
+        symlink(fixture.root.join("outside"), folder.join("symlink")).unwrap();
+        let (dir, source) = fixture.source(&fixture.root, OsStr::new("folder"));
+        assert_eq!(fixture.trash(&dir, &source), Err(Outcome::Refused));
+        assert!(!fixture.store_path().exists());
+        fs::remove_file(folder.join("symlink")).unwrap();
+        fs::hard_link(fixture.root.join("outside"), folder.join("hardlink")).unwrap();
+        let (dir, source) = fixture.source(&fixture.root, OsStr::new("folder"));
+        assert_eq!(fixture.trash(&dir, &source), Err(Outcome::Refused));
+        fs::remove_file(folder.join("hardlink")).unwrap();
+        fs::create_dir(folder.join(".veyra-transfer-fixture")).unwrap();
+        let (dir, source) = fixture.source(&fixture.root, OsStr::new("folder"));
+        assert_eq!(fixture.trash(&dir, &source), Err(Outcome::Refused));
+        assert_eq!(fs::read(folder.join("ordinary")).unwrap(), b"preserve");
+        assert_eq!(fs::read(fixture.root.join("outside")).unwrap(), b"outside");
+        assert!(!fixture.store_path().exists());
+        // A synthetic small scan budget is enforced before collecting more.
+        fs::remove_dir(folder.join(".veyra-transfer-fixture")).unwrap();
+        let pin = File::open(&folder).unwrap();
+        let mut budget = 1;
+        assert!(matches!(
+            tree::Capture::collect(&pin, mount(&pin).unwrap(), &mut budget),
+            Err(Outcome::Refused)
+        ));
+    }
+
+    #[test]
+    fn nested_file_change_invalidates_old_restore_and_empty_confirmation() {
+        let fixture = Fixture::new();
+        let folder = fixture.root.join("folder");
+        fs::create_dir_all(folder.join("nested")).unwrap();
+        fs::write(folder.join("nested/file"), b"old bytes").unwrap();
+        let (dir, source) = fixture.source(&fixture.root, OsStr::new("folder"));
+        fixture.trash(&dir, &source).unwrap();
+        let confirmed = fixture.item();
+        let location = fixture.store_path().join("files").join(confirmed.key());
+        fs::write(location.join("nested/file"), b"new bytes").unwrap();
+        assert_eq!(fixture.restore(&confirmed).unwrap_err(), Outcome::SourceChanged);
+        let rejected = empty_at(&fixture.root, fixture.home.path(), &fixture.data, &[confirmed]);
+        assert_eq!(rejected, EmptyTrashReport {requested:1,removed:0,failure:Some(Outcome::SourceChanged)});
+        assert_eq!(fs::read(location.join("nested/file")).unwrap(), b"new bytes");
+        let fresh = fixture.item();
+        fixture.restore(&fresh).unwrap();
+        assert_eq!(fs::read(folder.join("nested/file")).unwrap(), b"new bytes");
+    }
+
+    #[test]
+    fn confirmed_only_empty_removes_verified_file_and_folder_leaves_external_and_new() {
+        let fixture = Fixture::new();
+        let folder = fixture.root.join("folder");
+        fs::create_dir_all(folder.join("sub/empty-folder")).unwrap();
+        fs::write(folder.join("sub/a"), b"a").unwrap();
+        fs::write(folder.join("b"), b"bbb").unwrap();
+        fs::write(fixture.root.join("file"), b"old file").unwrap();
+        for name in ["folder","file"] {
+            let (dir, source) = fixture.source(&fixture.root, OsStr::new(name));
+            fixture.trash(&dir, &source).unwrap();
+        }
+        let confirmed = fixture.list().entries;
+        assert_eq!(confirmed.len(), 2);
+        let store = fixture.store_path();
+        fs::write(store.join("files/stranger"), b"stranger payload").unwrap();
+        fs::write(store.join("info/stranger.trashinfo"), b"unknown record").unwrap();
+        fs::write(fixture.root.join("new"), b"newly trashed item").unwrap();
+        let (dir, source) = fixture.source(&fixture.root, OsStr::new("new"));
+        fixture.trash(&dir, &source).unwrap();
+        let report = empty_at(&fixture.root, fixture.home.path(), &fixture.data, &confirmed);
+        assert_eq!(report, EmptyTrashReport {requested:2,removed:2,failure:None});
+        for entry in confirmed {
+            assert!(!store.join("files").join(entry.key()).exists());
+            assert!(!store.join("info").join(format!("{}.trashinfo", entry.key().to_str().unwrap())).exists());
+        }
+        assert_eq!(fs::read(store.join("files/stranger")).unwrap(), b"stranger payload");
+        assert_eq!(fs::read(store.join("info/stranger.trashinfo")).unwrap(), b"unknown record");
+        let left = fixture.list();
+        assert_eq!(left.entries.len(),1);
+        assert_eq!(left.entries[0].name(),OsStr::new("new"));
+        assert_eq!(left.unavailable,1);
+        fixture.restore(&left.entries[0]).unwrap();
+        assert_eq!(fs::read(fixture.root.join("new")).unwrap(),b"newly trashed item");
+    }
+
+    #[test]
+    fn checked_empty_preflight_does_not_delete_any_if_later_snapshot_stale() {
+        let fixture = Fixture::new();
+        for name in ["a", "z"] {
+            fs::write(fixture.root.join(name), b"old").unwrap();
+            let (dir,source) = fixture.source(&fixture.root,OsStr::new(name));
+            fixture.trash(&dir,&source).unwrap();
+        }
+        let entries = fixture.list().entries;
+        let payload = fixture.store_path().join("files").join(entries[1].key());
+        fs::write(&payload,b"changed").unwrap();
+        let report = empty_at(&fixture.root,fixture.home.path(),&fixture.data,&entries);
+        assert_eq!(report,EmptyTrashReport {requested:2,removed:0,failure:Some(Outcome::SourceChanged)});
+        assert_eq!(fs::read(fixture.store_path().join("files").join(entries[0].key())).unwrap(),b"old");
+        assert_eq!(fs::read(&payload).unwrap(),b"changed");
+    }
+
+    #[test]
+    fn replacement_after_confirmation_is_not_deleted_and_record_remains() {
+        let fixture = Fixture::new();
+        fs::write(fixture.root.join("file"), b"original").unwrap();
+        let (dir,source)=fixture.source(&fixture.root,OsStr::new("file"));
+        fixture.trash(&dir,&source).unwrap();
+        let entry=fixture.item();
+        let payload=fixture.store_path().join("files").join(entry.key());
+        let saved=fixture.home.path().join("original-saved");
+        let report=empty_inner(&fixture.root,fixture.home.path(),&fixture.data,&[entry],|| {
+            fs::rename(&payload,&saved).unwrap();
+            fs::write(&payload,b"replacement").unwrap();
+        });
+        assert_eq!(report.removed,0);
+        assert!(report.failure.is_some());
+        assert_eq!(fs::read(&payload).unwrap(),b"replacement");
+        assert_eq!(fs::read(&saved).unwrap(),b"original");
+        assert_eq!(fixture.list().unavailable,1);
+    }
+
+    #[test]
+    fn partial_purge_retains_verified_remaining_folder_for_restore() {
+        let fixture = Fixture::new();
+        let folder=fixture.root.join("folder");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("a"),b"keep a").unwrap();
+        fs::write(folder.join("z"),b"delete z").unwrap();
+        let (dir,source)=fixture.source(&fixture.root,OsStr::new("folder"));
+        fixture.trash(&dir,&source).unwrap();
+        let entry=fixture.item();
+        let (home,mount_id)=home(fixture.home.path()).unwrap();
+        let opened=store(fixture.home.path(),&fixture.data,&home,mount_id,false).unwrap().unwrap();
+        opened.lock(true).unwrap();
+        let key=component(entry.key()).unwrap();
+        let pin=open_child(&opened.files,&key,libc::O_PATH).unwrap();
+        let mut budget=tree::MAX_NODES;
+        let capture=tree::Capture::collect(&pin,mount_id,&mut budget).unwrap();
+        let mut calls=0;
+        let result=capture.purge(&opened.files,&key,mount_id,|| {
+            calls+=1;
+            if calls>1 { Err(Outcome::NeedsVerification) } else { Ok(()) }
+        });
+        assert_eq!(result,Err(Outcome::NeedsVerification));
+        drop(opened);
+        let fresh=fixture.item();
+        assert_ne!(entry,fresh);
+        fixture.restore(&fresh).unwrap();
+        assert_eq!(fs::read(folder.join("a")).unwrap(),b"keep a");
+        assert!(!folder.join("z").exists());
     }
 
     #[test]
@@ -1019,12 +1424,13 @@ mod tests {
             panic!("checkpoint released without killing fixture child");
         };
         match stage.as_str() {
-            "post-info" | "post-trash" => {
+            "post-info" | "post-trash" | "post-info-folder" | "post-trash-folder" => {
+                let name = if stage.ends_with("-folder") { "folder" } else { "file" };
                 let dir = Directory::inspect(root.clone(), vec![]).unwrap();
                 let src = Source::in_directory(
                     &dir,
-                    "file".into(),
-                    &fs::symlink_metadata(root.join("file")).unwrap(),
+                    name.into(),
+                    &fs::symlink_metadata(root.join(name)).unwrap(),
                 )
                 .unwrap();
                 move_inner(
@@ -1033,23 +1439,42 @@ mod tests {
                     &home,
                     &data,
                     || {
-                        if stage == "post-info" {
+                        if stage.starts_with("post-info") {
                             boundary();
                         }
                     },
                     || {
-                        if stage == "post-trash" {
+                        if stage.starts_with("post-trash") {
                             boundary();
                         }
                     },
                 )
                 .unwrap();
             }
-            "post-restore" => {
+            "post-restore" | "post-restore-folder" => {
                 let mut listing = list_at(&root, &home, &data).unwrap();
                 assert_eq!(listing.entries.len(), 1);
                 let item = listing.entries.remove(0);
                 restore_inner(&root, &home, &data, &item, boundary).unwrap();
+            }
+            "mid-empty-folder" => {
+                let entry = list_at(&root, &home, &data).unwrap().entries.remove(0);
+                assert!(entry.is_folder());
+                let (home_fd,mount_id) = super::home(&home).unwrap();
+                let opened = store(&home,&data,&home_fd,mount_id,false).unwrap().unwrap();
+                opened.lock(true).unwrap();
+                let expected=opened.identities().unwrap();
+                let key=component(entry.key()).unwrap();
+                let pin=open_child(&opened.files,&key,libc::O_PATH).unwrap();
+                let mut budget=tree::MAX_NODES;
+                let capture=tree::Capture::collect(&pin,mount_id,&mut budget).unwrap();
+                assert_eq!(entry.tree.as_ref(),Some(&capture.summary()));
+                let mut calls=0;
+                capture.purge(&opened.files,&key,mount_id,|| {
+                    calls+=1;
+                    if calls==2 { boundary(); }
+                    revalidate_store(&home,&data,&home_fd,mount_id,expected)
+                }).unwrap();
             }
             _ => panic!("unknown fixture checkpoint"),
         }
@@ -1122,6 +1547,56 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"keep me");
         assert!(fixture.list().entries.is_empty());
         assert_eq!(fixture.list().unavailable, 2);
+    }
+
+    #[test]
+    fn folder_crash_boundaries_preserve_raw_nested_data_and_partial_purge() {
+        let fixture=Fixture::with_prefix("veyra-trash-crash-");
+        fs::write(fixture.home.path().join("test-marker"),b"veyra-disposable-trash-fixture").unwrap();
+        let folder=fixture.root.join("folder");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("a"),b"keep remaining").unwrap();
+        fs::write(folder.join("z"),b"explicitly selected purge").unwrap();
+        let before=fs::metadata(folder.join("a")).unwrap().ino();
+        kill_fixture_at(&fixture,"post-info-folder");
+        assert_eq!(fs::read(folder.join("a")).unwrap(),b"keep remaining");
+        assert!(fixture.list().entries.is_empty());
+        assert_eq!(fixture.list().unavailable,1);
+        kill_fixture_at(&fixture,"post-trash-folder");
+        assert!(!folder.exists());
+        assert!(fixture.item().is_folder());
+        kill_fixture_at(&fixture,"post-restore-folder");
+        assert_eq!(fs::metadata(folder.join("a")).unwrap().ino(),before);
+        assert_eq!(fs::read(folder.join("z")).unwrap(),b"explicitly selected purge");
+        assert!(fixture.list().entries.is_empty());
+        // Now a genuine killed subprocess at a permanent-delete boundary.
+        let (dir,source)=fixture.source(&fixture.root,OsStr::new("folder"));
+        fixture.trash(&dir,&source).unwrap();
+        kill_fixture_at(&fixture,"mid-empty-folder");
+        let remaining=fixture.item();
+        assert!(remaining.is_folder());
+        assert_eq!(remaining.size(),14);
+        fixture.restore(&remaining).unwrap();
+        assert_eq!(fs::read(folder.join("a")).unwrap(),b"keep remaining");
+        assert_eq!(fs::metadata(folder.join("a")).unwrap().ino(),before);
+        assert!(!folder.join("z").exists());
+    }
+
+    #[test]
+    fn concurrent_private_store_lock_refuses_second_operation() {
+        let fixture=Fixture::new();
+        fs::write(fixture.root.join("file"),b"data").unwrap();
+        let (dir,source)=fixture.source(&fixture.root,OsStr::new("file"));
+        fixture.trash(&dir,&source).unwrap();
+        let entry=fixture.item();
+        let (home_fd,mount_id)=home(fixture.home.path()).unwrap();
+        let first=store(fixture.home.path(),&fixture.data,&home_fd,mount_id,false).unwrap().unwrap();
+        first.lock(true).unwrap();
+        assert_eq!(fixture.restore(&entry).unwrap_err(),Outcome::Busy);
+        assert_eq!(empty_at(&fixture.root,fixture.home.path(),&fixture.data,&[entry.clone()]).failure,Some(Outcome::Busy));
+        drop(first);
+        fixture.restore(&entry).unwrap();
+        assert_eq!(fs::read(fixture.root.join("file")).unwrap(),b"data");
     }
 
     #[test]

@@ -1,4 +1,5 @@
 mod offline;
+mod layout_input;
 mod motion;
 mod secret;
 mod view;
@@ -47,7 +48,8 @@ use wayland_client::{
 
 enum Event {
     Phase(Phase),
-    Result(Result<Receipt, String>),
+    BootStatus(bool),
+    Result(Result<Receipt, offline::InstallFailure>),
 }
 struct App {
     registry: RegistryState,
@@ -65,7 +67,27 @@ struct App {
     last_cursor_shape: Option<CursorShape>,
     choices: Choices,
     physical: Option<offline::Candidate>,
+    live: bool,
+    disks: Vec<offline::Candidate>,
+    disk_error: bool,
+    readiness:Option<offline::Readiness>,
+    readiness_worker:Option<mpsc::Receiver<offline::Readiness>>,
+    inventory_worker:Option<mpsc::Receiver<io::Result<Vec<offline::Candidate>>>>,
+    preflight_worker:Option<mpsc::Receiver<io::Result<String>>>,
+    preflight_ok:bool,
+    partition_summary:Option<String>,
+    preflight_error:Option<String>,
+    possibly_changed:bool,
+    boot_entry:Option<bool>,
+    restart_worker:Option<mpsc::Receiver<io::Result<()>>>,
+    disk_page: usize,
     password: secret::Secret,
+    repeat:secret::Secret,
+    test_text:String,
+    layout_input:Option<layout_input::LayoutInput>,
+    right_alt:bool,
+    caps:bool,
+    num:bool,
     pending_keyboard: Option<veyra_installer::Keyboard>,
     intro: Option<(Instant, u32)>,
     intro_pending: bool,
@@ -75,7 +97,7 @@ struct App {
     target_frame: Option<veyra_ui::Pixmap>,
     next_frame: Instant,
     reduce_motion: bool,
-    pending_result: Option<Result<Receipt, String>>,
+    pending_result: Option<Result<Receipt, offline::InstallFailure>>,
     step: Step,
     phase: Option<Phase>,
     error: Option<String>,
@@ -102,9 +124,22 @@ struct App {
     trace: bool,
     last_trace: Option<Step>,
 }
+fn boot_art(kind:&str)->Result<(),Box<dyn std::error::Error>> {
+    use std::io::Write;
+    let pix=match kind {
+        "--boot-art-logo"=>veyra_ui::installer_art::medallion(192).ok_or("Missing Veyra artwork")?,
+        "--boot-art-track"|"--boot-art-fill"=>{
+            let mut p=tiny_skia::Pixmap::new(220,4).ok_or("Image allocation failed")?;
+            p.fill(if kind.ends_with("track"){tiny_skia::Color::from_rgba8(48,56,73,255)}else{tiny_skia::Color::from_rgba8(162,197,255,255)});p
+        }
+        _=>return Err("Unknown boot artwork".into()),
+    };
+    std::io::stdout().lock().write_all(&pix.encode_png()?)?;Ok(())
+}
 fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let r = if args == ["--self-test"] {
+    let r = if args.len()==1 && matches!(args[0].as_str(),"--boot-art-logo"|"--boot-art-track"|"--boot-art-fill") {boot_art(&args[0])}
+    else if args == ["--self-test"] {
         let c = Choices {
             disk: Some(Disk::Test),
             confirmed: true,
@@ -169,8 +204,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         cursor_serial: None,
         last_cursor_shape: None,
         choices: Choices::default(),
-        physical: offline::Candidate::discover(),
+        physical: None,
+        live: offline::live_context(),
+        disks: Vec::new(),
+        disk_error: false,
+        readiness:None,readiness_worker:None,
+        inventory_worker:None,preflight_worker:None,preflight_ok:false,partition_summary:None,preflight_error:None,possibly_changed:false,boot_entry:None,restart_worker:None,
+        disk_page: 0,
         password: secret::Secret::default(),
+        repeat:secret::Secret::default(),test_text:String::new(),layout_input:layout_input::LayoutInput::new(veyra_installer::Keyboard::Us),right_alt:false,caps:false,num:false,
         pending_keyboard: None,
         intro: None,
         intro_pending: true,
@@ -207,6 +249,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         trace,
         last_trace: None,
     };
+    if a.live {a.start_readiness();}
     a.window.commit();
     while !a.exit {
         q.dispatch_pending(&mut a)?;
@@ -246,7 +289,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .clamp(1, 16)
         } else if a.pending_result.is_some() {
             1
-        } else if a.worker.is_some() {
+        } else if a.worker.is_some() || a.inventory_worker.is_some() || a.preflight_worker.is_some() || a.restart_worker.is_some() || a.readiness_worker.is_some() {
             50
         } else {
             -1
@@ -280,6 +323,20 @@ impl App {
         Scene {
             choices: &self.choices,
             physical: self.physical.as_ref(),
+            live: self.live,
+            disks: &self.disks,
+            disk_error: self.disk_error,
+            readiness:self.readiness.as_ref(),
+            readiness_loading:self.readiness_worker.is_some(),
+            disk_loading:self.inventory_worker.is_some(),
+            preflight_loading:self.preflight_worker.is_some(),
+            preflight_ok:self.preflight_ok,
+            partition_summary:self.partition_summary.as_deref(),
+            preflight_error:self.preflight_error.as_deref(),
+            possibly_changed:self.possibly_changed,
+            boot_entry:self.boot_entry,
+            restart_pending:self.restart_worker.is_some(),
+            disk_page: self.disk_page,
             step: self.step,
             phase: self.phase,
             error: self.error.as_deref(),
@@ -290,6 +347,10 @@ impl App {
             maximized: self.maximized,
             select_all: self.select_all,
             password_len: self.password.count(),
+            repeat_len:self.repeat.count(),
+            passwords_match:self.password.matches(&self.repeat),
+            test_text:&self.test_text,
+            input_layout_available:self.layout_input.is_some(),
             password_strength: self.password.strength(),
             pending_keyboard: self.pending_keyboard,
             account_confirmed: self.account_confirmed,
@@ -397,17 +458,19 @@ impl App {
             let before = self.step;
             self.intro = None;
             if before == Step::Account && (step != Step::Review || self.choices.disk != Some(Disk::Physical)) {
-                self.password.clear();
+                self.password.clear();self.repeat.clear();
             }
+            if before==Step::Account {self.repeat.clear();}
+            if matches!(step,Step::Keyboard|Step::KeyboardExtra){self.test_text.clear();self.layout_input=layout_input::LayoutInput::new(self.choices.keyboards[0]);}
             if step == Step::Account {
                 self.account_confirmed = false;
                 self.choices.password_requested = false;
-                self.password.clear();
+                self.password.clear();self.repeat.clear();self.choices.login_keyboard=None;self.layout_input=layout_input::LayoutInput::new(self.choices.login_keyboard());
             }
-            if step == Step::Disk {
-                self.physical = offline::Candidate::discover();
-                self.choices.disk = None;
-            }
+            if before==Step::Review {self.preflight_worker=None;self.preflight_ok=false;self.partition_summary=None;self.preflight_error=None;}
+            if before==Step::Disk && step!=Step::Disk {self.inventory_worker=None;}
+            if step == Step::Disk { self.refresh_disks(); }
+            if step==Step::Review && self.live {self.start_preflight();}
             if step == Step::KeyboardExtra {
                 self.pending_keyboard = None;
             }
@@ -441,6 +504,7 @@ impl App {
                 self.last_frame = None;
                 if step == Step::Splash {
                     self.intro_pending = true;
+                    if self.live {self.start_readiness();}
                 }
             }
             let forward = before.back() != Some(step);
@@ -468,8 +532,51 @@ impl App {
     }
     fn close(&mut self) {
         if self.step != Step::Installing {
-            self.password.clear();
+            self.password.clear();self.repeat.clear();
             self.exit = true;
+        }
+    }
+    fn refresh_disks(&mut self) {
+        self.choices.disk = None;
+        self.choices.confirmed = false;
+        self.physical = None;
+        self.disk_page = 0;
+        self.disks.clear();
+        self.disk_error = false;
+        if self.live {
+            let (tx,rx)=mpsc::channel();
+            if std::thread::Builder::new().name("veyra-disk-inventory".into()).spawn(move||{let _=tx.send(offline::Candidate::discover());}).is_ok(){self.inventory_worker=Some(rx);}else{self.disk_error=true;}
+        }
+        self.focus = None;
+        self.hover = None;
+        self.pressed = None;
+    }
+    fn start_readiness(&mut self) {
+        if !self.live||self.readiness_worker.is_some(){return;}
+        self.readiness=None;let(tx,rx)=mpsc::channel();
+        if std::thread::Builder::new().name("veyra-live-readiness".into()).spawn(move||{let _=tx.send(offline::readiness());}).is_ok(){self.readiness_worker=Some(rx);}
+        else{self.readiness=Some(offline::Readiness{worker:false,network:offline::Network::Unavailable,audio:false});}
+        self.dirty=true;
+    }
+    fn start_preflight(&mut self) {
+        self.choices.confirmed=false;self.preflight_ok=false;self.partition_summary=None;self.preflight_error=None;
+        let Some(disk)=self.physical.clone() else {self.preflight_error=Some("No reviewed disk".into());return;};
+        let choices=self.choices.clone();let (tx,rx)=mpsc::channel();
+        if std::thread::Builder::new().name("veyra-preflight".into()).spawn(move||{let _=tx.send(disk.preflight(&choices));}).is_ok(){self.preflight_worker=Some(rx);}else{self.preflight_error=Some("Could not start preflight".into());}
+    }
+    fn drain_preflight(&mut self){
+        if let Some(rx)=self.readiness_worker.as_ref(){
+            let result=match rx.try_recv(){Ok(r)=>Some(r),Err(mpsc::TryRecvError::Disconnected)=>Some(offline::Readiness{worker:false,network:offline::Network::Unavailable,audio:false}),_=>None};
+            if let Some(result)=result{self.readiness_worker=None;if self.trace{eprintln!("installer Live ready={} network={:?} audio={}",result.worker,result.network,result.audio);}self.readiness=Some(result);self.dirty=true;}
+        }
+        if let Some(rx)=self.inventory_worker.as_ref() {
+            let result=match rx.try_recv(){Ok(r)=>Some(r),Err(mpsc::TryRecvError::Disconnected)=>Some(Err(io::Error::other("Inventory stopped"))),_=>None};
+            if let Some(result)=result{self.inventory_worker=None;match result{Ok(disks)=>self.disks=disks,Err(_)=>self.disk_error=true};
+                if self.trace{eprintln!("installer live inventory disks={} eligible={} unavailable={}",self.disks.len(),self.disks.iter().filter(|d|d.eligible()).count(),self.disk_error);}self.dirty=true;}
+        }
+        if let Some(rx)=self.preflight_worker.as_ref(){
+            let result=match rx.try_recv(){Ok(r)=>Some(r),Err(mpsc::TryRecvError::Disconnected)=>Some(Err(io::Error::other("Preflight stopped"))),_=>None};
+            if let Some(result)=result{self.preflight_worker=None;match result{Ok(detail)=>{self.preflight_ok=true;self.partition_summary=Some(detail);},Err(err)=>self.preflight_error=Some(err.to_string())};self.choices.confirmed=false;if self.trace{eprintln!("installer preflight ready={}",self.preflight_ok);}self.dirty=true;}
         }
     }
     fn activate(&mut self, action: Action) {
@@ -514,10 +621,11 @@ impl App {
             Action::Language(l) => self.choices.language = l,
             Action::Keyboard(k) => {
                 if self.step == Step::Keyboard {
-                    self.choices.select_primary(k);
+                    self.choices.select_primary(k);self.choices.login_keyboard=None;
                 } else if self.step == Step::KeyboardExtra && !self.choices.keyboards.contains(&k) {
                     self.pending_keyboard = Some(k);
                 }
+                self.test_text.clear();self.layout_input=layout_input::LayoutInput::new(k);
             }
             Action::AddKeyboard => self.transition(Step::KeyboardExtra),
             Action::RemoveKeyboard(k) => {
@@ -526,28 +634,59 @@ impl App {
             Action::TryLive => self.transition(Step::Live),
             Action::Zone(z) => self.choices.zone = z,
             Action::Disk(d) => {
-                if d.enabled() && (d != Disk::Physical || self.physical.is_some()) {
+                if !self.live && d == Disk::Test {
                     self.choices.disk = Some(d);
                     self.choices.confirmed = false;
                 }
             }
-            Action::Username | Action::Hostname | Action::Password => {
+            Action::PhysicalDisk(i) => {
+                if self.live && let Some(disk) = self.disks.get(i).filter(|d| d.eligible()) {
+                    self.physical = Some(disk.clone());
+                    self.choices.disk = Some(Disk::Physical);
+                    self.choices.confirmed = false;
+                    if self.trace { eprintln!("installer selected disk={}", disk.name); }
+                }
+            }
+            Action::DiskPagePrev => self.disk_page = self.disk_page.saturating_sub(1),
+            Action::DiskPageNext => {
+                if (self.disk_page + 1) * view::DISKS_PER_PAGE < self.disks.len() {
+                    self.disk_page += 1;
+                }
+            }
+            Action::RefreshDisks => self.refresh_disks(),
+            Action::RefreshReadiness => self.start_readiness(),
+            Action::RetryPreflight=>self.start_preflight(),
+            Action::ReturnToDisks=>{self.password.clear();self.choices.confirmed=false;self.error=None;self.transition(Step::Disk);},
+            Action::CyclePasswordLayout=>{
+                let cur=self.choices.login_keyboard();let index=self.choices.keyboards.iter().position(|k|*k==cur).unwrap_or(0);
+                let layout=self.choices.keyboards[(index+1)%self.choices.keyboards.len()];
+                self.choices.login_keyboard=Some(layout);self.layout_input=layout_input::LayoutInput::new(layout);
+            },
+            Action::Username | Action::Hostname | Action::Password | Action::PasswordRepeat | Action::LayoutTest => {
                 self.focus = Some(action);
                 self.select_all = false;
             }
             Action::Confirm => self.choices.confirmed = !self.choices.confirmed,
             Action::Finish => self.close(),
+            Action::Restart=>{
+                if self.live&&self.step==Step::Done&&self.restart_worker.is_none(){
+                    let (tx,rx)=mpsc::channel();
+                    if std::thread::Builder::new().name("veyra-restart".into()).spawn(move||{let _=tx.send(offline::restart_after_install());}).is_ok(){self.restart_worker=Some(rx);}else{self.error=Some("Restart could not start".into());}
+                }
+            },
         }
         self.dirty = true;
     }
     fn start(&mut self) {
         if self.worker.is_some()
             || !self.account_confirmed
+            || (self.live&&!self.preflight_ok)
             || self.step.next(&self.choices) != Some(Step::Installing)
         {
             return;
         }
         let c = self.choices.clone();
+        if self.live != (c.disk == Some(Disk::Physical)) { return; }
         let physical = if c.disk == Some(Disk::Physical) {
             let Some(disk) = self.physical.clone() else { return; };
             Some(disk)
@@ -565,10 +704,10 @@ impl App {
             .name("veyra-rehearsal".into())
             .spawn(move || {
                 let result = if let Some(disk) = physical {
-                    disk.install(&c,password.bytes(),|p|{let _=tx.send(Event::Phase(p));})
+                    disk.install(&c,password.bytes(),|p|{let _=tx.send(Event::Phase(p));},|registered|{let _=tx.send(Event::BootStatus(registered));})
                 } else {
-                    image::rehearse(&c, |p| {let _=tx.send(Event::Phase(p));})
-                }.map_err(|e|e.to_string());
+                    image::rehearse(&c, |p| {let _=tx.send(Event::Phase(p));}).map_err(offline::InstallFailure::safe)
+                };
                 drop(password);
                 let _ = tx.send(Event::Result(result));
             }) {
@@ -578,11 +717,17 @@ impl App {
             }
             Err(e) => {
                 self.error = Some(e.to_string());
+                self.possibly_changed=false;
                 self.transition(Step::Failed);
             }
         }
     }
     fn drain(&mut self) {
+        self.drain_preflight();
+        if let Some(rx)=self.restart_worker.as_ref(){
+            let result=match rx.try_recv(){Ok(r)=>Some(r),Err(mpsc::TryRecvError::Disconnected)=>Some(Err(io::Error::other("Restart worker stopped"))),_=>None};
+            if let Some(result)=result{self.restart_worker=None;match result{Ok(())=>self.close(),Err(_)=>self.error=Some(self.choices.language.tr("Перезагрузка не подтверждена. Используйте системное меню.","Перезавантаження не підтверджено. Скористайтеся системним меню.","Restart not confirmed. Use the system menu.").into())};self.dirty=true;}
+        }
         let mut finished = None;
         if let Some(rx) = self.worker.as_ref() {
             loop {
@@ -594,13 +739,14 @@ impl App {
                             eprintln!("installer phase={p:?}");
                         }
                     }
+                    Ok(Event::BootStatus(registered))=>{self.boot_entry=Some(registered);self.dirty=true;if self.trace{eprintln!("installer EFI entry registered={registered}");}},
                     Ok(Event::Result(r)) => {
                         finished = Some(r);
                         break;
                     }
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => {
-                        finished = Some(Err("Rehearsal worker stopped".into()));
+                        finished = Some(Err(offline::InstallFailure::unknown("Installer worker stopped")));
                         break;
                     }
                 }
@@ -618,8 +764,9 @@ impl App {
                         self.transition(Step::Done)
                     }
                     Err(e) => {
-                        eprintln!("installer error: {e}");
-                        self.error = Some(e);
+                        eprintln!("installer error: {}",e.message);
+                        self.possibly_changed=e.possibly_changed;
+                        self.error = Some(e.message);
                         self.transition(Step::Failed)
                     }
                 }
@@ -684,13 +831,15 @@ impl App {
             self.activate(self.focus.unwrap());
             return;
         }
-        if self.step != Step::Account || self.alt {
-            return;
+        if matches!(self.step,Step::Keyboard|Step::KeyboardExtra) && self.focus==Some(Action::LayoutTest) {
+            if e.keysym==Keysym::BackSpace {self.test_text.pop();} else if !self.ctrl && (!self.alt||self.right_alt) && let Some(layout)=self.layout_input.as_mut(){let text=layout.text(e.raw_code,self.shift,self.caps,self.num,self.right_alt);if self.test_text.chars().count()+text.chars().count()<=28&&!text.chars().any(char::is_control){self.test_text.push_str(&text);}}
+            self.dirty=true;return;
         }
-        if self.focus == Some(Action::Password) {
-            let field = &mut self.password;
+        if self.step != Step::Account || (self.alt&&!self.right_alt) {return;}
+        if matches!(self.focus,Some(Action::Password|Action::PasswordRepeat)) {
+            let field = if self.focus==Some(Action::Password){&mut self.password}else{&mut self.repeat};
             if self.ctrl {
-                if matches!(e.keysym, Keysym::a | Keysym::A) {
+                if e.raw_code==30 {
                     self.select_all = true;
                 }
             } else if e.keysym == Keysym::BackSpace {
@@ -700,12 +849,11 @@ impl App {
                 } else {
                     field.pop();
                 }
-            } else if let Some(value) = e.utf8.as_ref() {
-                if self.select_all {
-                    field.clear();
-                    self.select_all = false;
-                }
-                field.push(value);
+            } else if let Some(layout)=self.layout_input.as_mut() {
+                if self.select_all {field.clear();self.select_all=false;}
+                let mut value=layout.text(e.raw_code,self.shift,self.caps,self.num,self.right_alt);
+                field.push(&value);
+                unsafe{secret::wipe(value.as_bytes_mut());}
             }
             if let Some(value) = e.utf8.as_mut() {
                 unsafe {
@@ -723,7 +871,7 @@ impl App {
             _ => return,
         };
         if self.ctrl {
-            if matches!(e.keysym, Keysym::a | Keysym::A) {
+            if e.raw_code==30 {
                 self.select_all = true;
                 self.dirty = true;
             }
@@ -917,10 +1065,10 @@ impl KeyboardHandler for App {
         if s == self.window.wl_surface() {
             self.focused = false;
             if self.step == Step::Account {
-                self.password.clear();
+                self.password.clear();self.repeat.clear();
                 self.account_confirmed = false;
             }
-            self.ctrl = false;
+            self.ctrl = false;self.right_alt=false;
             self.alt = false;
             self.shift = false;
             self.select_all = false;
@@ -936,6 +1084,7 @@ impl KeyboardHandler for App {
         e: KeyEvent,
     ) {
         if self.focused {
+            if e.raw_code==100{self.right_alt=true;}
             self.input(e);
         }
     }
@@ -945,8 +1094,9 @@ impl KeyboardHandler for App {
         _: &QueueHandle<Self>,
         _: &wl_keyboard::WlKeyboard,
         _: u32,
-        _: KeyEvent,
+        e: KeyEvent,
     ) {
+        if e.raw_code==100{self.right_alt=false;}
     }
     fn update_modifiers(
         &mut self,
@@ -959,7 +1109,7 @@ impl KeyboardHandler for App {
     ) {
         self.ctrl = m.ctrl;
         self.alt = m.alt || m.logo;
-        self.shift = m.shift;
+        self.shift = m.shift;self.caps=m.caps_lock;self.num=m.num_lock;
     }
 }
 impl PointerHandler for App {
